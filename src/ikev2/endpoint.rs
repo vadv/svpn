@@ -125,39 +125,41 @@ impl Endpoint {
 #[cfg(target_os = "linux")]
 fn send_on(socket: &UdpSocket, bytes: &[u8], to: SocketAddr, device: &str) -> std::io::Result<()> {
     use nix::libc;
+    use nix::net::if_::if_nametoindex;
+    use nix::sys::socket::{ControlMessage, MsgFlags, SockaddrIn, sendmsg};
     use std::io::IoSlice;
+    use std::os::fd::AsRawFd;
 
-    let name = std::ffi::CString::new(device)
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "interface has NUL"))?;
-    // SAFETY: `name` is a NUL-terminated interface name for this call.
-    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-    if index == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-
-    // SAFETY: `control` is u64-aligned and holds CMSG_SPACE(in_pktinfo) bytes.
-    // The header and its data are initialized before use; all pointers stay
-    // alive until sendmsg returns, and the packet info selects only ifindex.
-    let space = unsafe { libc::CMSG_SPACE(size_of::<libc::in_pktinfo>() as u32) } as usize;
-    let mut control = vec![0u64; space.div_ceil(size_of::<u64>())];
-    let header = control.as_mut_ptr().cast::<libc::cmsghdr>();
-    unsafe {
-        std::ptr::write(header, std::mem::zeroed());
-        (*header).cmsg_level = libc::IPPROTO_IP;
-        (*header).cmsg_type = libc::IP_PKTINFO;
-        (*header).cmsg_len = libc::CMSG_LEN(size_of::<libc::in_pktinfo>() as u32) as usize;
-        let info = libc::CMSG_DATA(header).cast::<libc::in_pktinfo>();
-        std::ptr::write(info, std::mem::zeroed());
-        (*info).ipi_ifindex = index as i32;
-    }
-    let control_bytes = unsafe { std::slice::from_raw_parts(control.as_ptr().cast::<u8>(), space) };
-    let address = socket2::SockAddr::from(to);
-    let message = socket2::MsgHdr::new()
-        .with_addr(&address)
-        .with_buffers(&[IoSlice::new(bytes)])
-        .with_control(control_bytes);
-    let socket = socket2::SockRef::from(socket);
-    let sent = socket.sendmsg(&message, libc::MSG_DONTWAIT)?;
+    let index =
+        if_nametoindex(device).map_err(|errno| std::io::Error::from_raw_os_error(errno as i32))?;
+    let info = libc::in_pktinfo {
+        ipi_ifindex: index as i32,
+        ipi_spec_dst: libc::in_addr { s_addr: 0 },
+        ipi_addr: libc::in_addr { s_addr: 0 },
+    };
+    let SocketAddr::V4(to) = to else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "IP_PKTINFO needs IPv4",
+        ));
+    };
+    let address = SockaddrIn::new(
+        to.ip().octets()[0],
+        to.ip().octets()[1],
+        to.ip().octets()[2],
+        to.ip().octets()[3],
+        to.port(),
+    );
+    let iov = [IoSlice::new(bytes)];
+    let control = [ControlMessage::Ipv4PacketInfo(&info)];
+    let sent = sendmsg(
+        socket.as_raw_fd(),
+        &iov,
+        &control,
+        MsgFlags::MSG_DONTWAIT,
+        Some(&address),
+    )
+    .map_err(|errno| std::io::Error::from_raw_os_error(errno as i32))?;
     if sent != bytes.len() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::WriteZero,
