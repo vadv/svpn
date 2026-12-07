@@ -132,12 +132,16 @@ impl RouteTable {
 /// Интерфейс default-маршрута с минимальной метрикой, кроме TUN и loopback.
 #[cfg(target_os = "linux")]
 pub fn parse_route_table(text: &str, skip: &str) -> Option<String> {
-    RouteTable::parse(text, skip)?.default_device()
+    RouteTable::parse(text, skip)?
+        .default_device()
+        .map(str::to_owned)
 }
 
 #[cfg(target_os = "linux")]
 pub fn wan_device(tun: &str) -> Result<String> {
-    Ok(RouteTable::load(tun)?.default_device)
+    RouteTable::load(tun)?
+        .default_device
+        .context("no default route outside the TUN")
 }
 
 #[cfg(not(target_os = "linux"))]
