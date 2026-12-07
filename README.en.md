@@ -45,7 +45,12 @@ sticky "work" {
 
 sticky "ru" {
   countries = ["RU"]
-  via       = local     # outside the VPN: the site sees your home IP
+  via       = local     // directly from this machine: the site sees your home IP
+}
+
+sticky "home" {
+  ips = ["192.168.0.0/24"]
+  via       = local     // directly from this machine: into the home network
 }
 
 // the diagram's third branch — whatever the rules did not catch:
@@ -59,6 +64,15 @@ when it returns — the external IP never flips back. `sticky-asn` pins every
 destination network to one VPS so a service sees a stable IP. Tunnel
 traffic is disguised: the client itself picks what to look like on the
 channel and switches to TCP when UDP is blocked.
+
+`via = local` works both ways. For public internet addresses it is the way
+outside the VPN: the site sees your home IP. For a connected local network
+it is direct access to it: the address has to be in a `sticky` block with
+`via = local` (for example `ips = ["192.168.0.0/24"]`), and the interface is
+then chosen by the route to that address — the longest mask in the routing
+table wins, the TUN is left out. This way `192.168.0.10` leaves through
+`br-lan` instead of the VPN exit. A subnet that no such block names is
+ordinary traffic and follows the exit rules.
 
 ## Quick start
 
@@ -224,10 +238,12 @@ Everything beyond the quick-start pair of servers is covered in
 [ADVANCED.en.md](ADVANCED.en.md):
 
 - `sticky` blocks: pinning exits by DNS names, IPs, ASNs and countries;
-- `via = local` — sending selected addresses outside the VPN;
+- `via = local` — sending selected addresses outside the VPN, and reaching
+  the local network;
 - `fallback_sticky` — how the pool serves the remaining traffic;
 - `dns { mode = "exit" }` — resolving DNS at the exit the traffic will use;
 - `telegram_proxy` — accepting Telegram's MTProto connections with Fake TLS;
+- `ikev2` — an IKEv2 VPN server for phones and computers;
 - Country and ASN databases and their background auto-update
   (`auto_job_update`);
 - hooks and environment variables;

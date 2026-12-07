@@ -14,12 +14,13 @@ COPY Cargo.toml Cargo.lock ./
 COPY README.md README.en.md ./
 COPY .cargo ./.cargo
 COPY src ./src
+COPY vendor ./vendor
 COPY scripts ./scripts
 COPY tests/stderr.rs tests/allocator.rs ./tests/
 RUN --mount=type=cache,id=svpn-router-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=svpn-router-target,target=/src/target \
-    cargo test --locked --target aarch64-unknown-linux-musl --all-targets \
-    && cargo clippy --locked --target aarch64-unknown-linux-musl --all-targets -- -D warnings \
+    cargo test --locked --workspace --target aarch64-unknown-linux-musl --all-targets \
+    && cargo clippy --locked --workspace --target aarch64-unknown-linux-musl --all-targets -- -D warnings \
     && cargo build --locked --release --target aarch64-unknown-linux-musl \
     && install -D target/aarch64-unknown-linux-musl/release/svpn /out/svpn-openwrt-aarch64 \
     && readelf -h /out/svpn-openwrt-aarch64 | grep -q 'Machine:.*AArch64' \

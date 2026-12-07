@@ -4,6 +4,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY README.md README.en.md ./
 COPY .cargo ./.cargo
 COPY src ./src
+COPY vendor ./vendor
 COPY scripts ./scripts
 COPY tests/stderr.rs ./tests/stderr.rs
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
@@ -13,7 +14,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    openssh-server openssh-client iproute2 iputils-ping python3 libssl3 procps iptables nftables tcpdump \
+    openssh-server openssh-client openssl iproute2 iputils-ping python3 libssl3 procps iptables nftables \
+    tcpdump \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /run/sshd
 COPY --from=build /svpn /usr/local/bin/svpn

@@ -6,6 +6,7 @@ import os
 
 import suite_bootstrap
 import suite_dns
+import suite_ikev2
 import suite_jobs
 import suite_pool
 import suite_recovery
@@ -31,6 +32,7 @@ GROUPS = (
     "sticky",
     "jobs",
     "zombie",
+    "ikev2",
 )
 
 # The pre-split registry interleaved the groups; keep the exact overall sequence.
@@ -55,6 +57,7 @@ _SEQUENCE = (
     + ("jobs",) * 3
     + ("zombie",) * 3
     + ("dns",) * 3
+    + ("ikev2",) * 9
 )
 _SUITES = {
     "bootstrap": suite_bootstrap,
@@ -68,6 +71,7 @@ _SUITES = {
     "jobs": suite_jobs,
     "zombie": suite_zombie,
     "dns": suite_dns,
+    "ikev2": suite_ikev2,
 }
 _PENDING = {group: iter(suite.TESTS) for group, suite in _SUITES.items()}
 TESTS = []

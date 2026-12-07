@@ -169,6 +169,7 @@ pub fn parse(text: &str, base: &Path, multi: bool) -> Result<ClientArgs> {
     crate::job::JobSpec::validate_all(&jobs)?;
     let dns = top.dns()?;
     let telegram_proxy = top.telegram_proxy(base)?;
+    let ikev2 = top.ikev2(base)?;
 
     // Deprecated: sticky owners are RAM-only; the key is accepted so old
     // configs keep parsing and the value is ignored.
@@ -204,6 +205,7 @@ pub fn parse(text: &str, base: &Path, multi: bool) -> Result<ClientArgs> {
         jobs,
         dns,
         telegram_proxy,
+        ikev2,
         hooks,
         globals,
     };
@@ -485,6 +487,7 @@ impl<'a> Top<'a> {
                         | "stats"
                         | "dns"
                         | "telegram_proxy"
+                        | "ikev2"
                 ),
                 "config: unknown block {name}"
             );
@@ -638,6 +641,97 @@ impl<'a> Top<'a> {
                 .map_err(anyhow::Error::msg)
                 .with_context(|| format!("telegram_proxy: invalid listen address {listen}"))?,
             secret: crate::mtproxy::Secret::from_file(&secret_file)?,
+        }))
+    }
+
+    /// The `ikev2` block: off unless `identity`, `cert_file`, `key_file`,
+    /// `clients` and `dns` are all set. The clients are `user "name"` blocks
+    /// inside it, each with the file its password is kept in.
+    fn ikev2(&mut self, base: &Path) -> Result<Option<crate::ikev2::Settings>> {
+        let Some(split) = self
+            .singletons
+            .iter_mut()
+            .find(|(name, _)| *name == "ikev2")
+            .map(|(_, split)| split)
+        else {
+            return Ok(None);
+        };
+        let identity = split.take_string("identity")?;
+        let cert_file = split.take_path("cert_file", base)?;
+        let key_file = split.take_path("key_file", base)?;
+        let clients = split.take_string("clients")?;
+        let dns = take_string_list(split, "dns")?;
+
+        let blocks = std::mem::take(&mut split.blocks);
+        let mut users = Vec::new();
+        let mut names = HashSet::new();
+        for block in &blocks {
+            ensure!(
+                block.identifier() == "user" && block.labels().len() == 1,
+                "config: ikev2 holds only `user \"name\" {{ ... }}` blocks, found {}",
+                block.identifier()
+            );
+            let name = block.labels()[0].as_str();
+            ensure!(
+                !name.trim().is_empty() && names.insert(name),
+                "config: ikev2 user names must be distinct and not empty: {name:?}"
+            );
+            let mut inner = Split::of(&block.body, "config: ikev2 user")?;
+            let password_file = inner.take_path("password_file", base)?;
+            inner.finish()?;
+            let password_file = password_file
+                .with_context(|| format!("config: ikev2 user {name}: password_file is required"))?;
+            let password = std::fs::read_to_string(&password_file)
+                .with_context(|| format!("read ikev2 password file {}", password_file.display()))?;
+            let password = password.strip_suffix('\n').unwrap_or(&password);
+            ensure!(
+                !password.is_empty() && !password.contains(['\n', '\r']),
+                "config: ikev2 password file {} must hold one line",
+                password_file.display()
+            );
+            users.push((name.to_owned(), password.to_owned()));
+        }
+
+        let (identity, cert_file, key_file, clients, dns) =
+            match (identity, cert_file, key_file, clients, dns) {
+                (None, None, None, None, None) => {
+                    ensure!(
+                        users.is_empty(),
+                        "config: ikev2 requires identity, cert_file, key_file, clients and dns"
+                    );
+                    return Ok(None);
+                }
+                (Some(identity), Some(cert_file), Some(key_file), Some(clients), Some(dns)) => {
+                    (identity, cert_file, key_file, clients, dns)
+                }
+                _ => bail!("config: ikev2 requires identity, cert_file, key_file, clients and dns"),
+            };
+        ensure!(
+            !users.is_empty(),
+            "config: ikev2 requires at least one user block"
+        );
+        let clients = crate::sticky::IpNet::parse(&clients)
+            .with_context(|| format!("config: ikev2: invalid clients network {clients}"))?;
+        ensure!(
+            !dns.is_empty() && dns.len() <= 3,
+            "config: ikev2: dns must list 1..=3 resolvers"
+        );
+        let dns = dns
+            .iter()
+            .map(|text| {
+                text.parse::<Ipv4Addr>()
+                    .with_context(|| format!("config: ikev2: invalid dns address {text}"))
+            })
+            .collect::<Result<Vec<Ipv4Addr>>>()?;
+        // The address range is checked where it is used, with the same words.
+        crate::ikev2::Addresses::new(clients)?;
+        Ok(Some(crate::ikev2::Settings {
+            identity,
+            cert_file,
+            key_file,
+            users,
+            clients,
+            dns,
         }))
     }
 

@@ -7,6 +7,10 @@ description = "IPv4 TUN VPN with SSH control"
 publish = false
 license = "MIT"
 
+[workspace]
+# The IKEv2 implementation is a separate crate: a fork with its own tests.
+members = ["vendor/ryke"]
+
 [dependencies]
 aes-gcm = { version = "0.10", features = ["aes", "zeroize"] }
 anyhow = "1"
@@ -17,7 +21,7 @@ getrandom = "0.3"
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
 http = "1.5.0"
-nix = { version = "0.31.3", default-features = false, features = ["fs", "signal", "resource"] }
+nix = { version = "0.31.3", default-features = false, features = ["fs", "signal", "resource", "net", "uio"] }
 quinn = { version = "0.11.12", default-features = false, features = ["rustls-ring", "runtime-tokio", "futures-io", "log"] }
 rlimit = "0.10"
 # Bundled SQLite: one pinned engine on every target, no system dependency.
@@ -41,6 +45,8 @@ hcl-rs = "0.20.0"
 aes = "0.9"
 ctr = "0.10"
 hmac = "0.13"
+# IKEv2 server for the built-in VPN clients: our fork of ryke, see vendor/ryke/FORK.md.
+ryke = { path = "vendor/ryke" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tikv-jemallocator = { version = "0.6", features = ["background_threads_runtime_support"] }

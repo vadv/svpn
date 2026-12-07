@@ -95,6 +95,22 @@ services:
       test:
         ipv4_address: 172.30.77.8
 
+  phone:
+    image: svpn-test:phone
+    build:
+      context: .
+      dockerfile: e2e/Dockerfile.phone
+    init: true
+    cap_add: [NET_ADMIN]
+    volumes:
+      - keys:/keys:ro
+    networks:
+      test:
+        ipv4_address: 172.30.77.9
+    depends_on:
+      keys:
+        condition: service_completed_successfully
+
   client:
     image: svpn-test:local
     init: true

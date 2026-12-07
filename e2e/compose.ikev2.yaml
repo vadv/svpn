@@ -1,0 +1,24 @@
+# The LAN of the IKEv2 group, added on top of compose.yaml: the hub reaches a
+# connected subnet through its own second interface while ordinary traffic
+# keeps the VPN exit. Only the ikev2 group loads this file; every other group
+# runs the client with its single interface, as before.
+services:
+  client:
+    networks:
+      lan:
+        ipv4_address: 172.30.88.2
+
+  lan_target:
+    image: svpn-test:local
+    init: true
+    command: [python3, -u, /e2e/target.py]
+    networks:
+      lan:
+        ipv4_address: 172.30.88.10
+
+networks:
+  lan:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.88.0/24

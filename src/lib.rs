@@ -31,6 +31,7 @@ pub mod geo;
 pub mod history;
 pub mod hooks;
 pub mod hub;
+pub mod ikev2;
 pub mod job;
 pub mod limits;
 pub mod link_io;
@@ -376,6 +377,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                     stats_db: args.stats_db,
                     dns: args.dns,
                     telegram_proxy: args.telegram_proxy,
+                    ikev2: args.ikev2,
                 },
             );
             tokio::pin!(client);

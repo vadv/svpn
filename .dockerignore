@@ -9,6 +9,8 @@
 !scripts/**
 !src/
 !src/**
+!vendor/
+!vendor/**
 !tests/stderr.rs
 !tests/allocator.rs
 !e2e/

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 usage() {
-    echo "Usage: $0 [--matrix] [all|bootstrap|lifecycle-pool|setup|udp|tcp-auto|reselect|recovery|sticky-asn|sticky|jobs|zombie|dns]"
+    echo "Usage: $0 [--matrix] [all|bootstrap|lifecycle-pool|setup|udp|tcp-auto|reselect|recovery|sticky-asn|sticky|jobs|zombie|dns|ikev2]"
     echo "Matrix groups: all, udp, tcp-auto. Run groups sequentially on a local Docker host."
 }
 matrix=0
@@ -17,20 +17,34 @@ export SVPN_TEST_GROUP=${1-all}
 case "$SVPN_TEST_GROUP" in
     -h|--help) usage; exit 0 ;;
     all|udp|tcp-auto) ;;
-    bootstrap|lifecycle-pool|setup|reselect|recovery|sticky-asn|sticky|jobs|zombie|dns)
+    bootstrap|lifecycle-pool|setup|reselect|recovery|sticky-asn|sticky|jobs|zombie|dns|ikev2)
         if (( matrix )); then usage >&2; exit 2; fi ;;
     *) usage >&2; exit 2 ;;
 esac
 cd "$(dirname "$0")/.."
 compose_file=$PWD/compose.yaml
 compose_project=svpn-test
-startup=(server server2 target target_by dns files)
+startup=(server server2 target target_by dns files phone)
+compose_files=("$compose_file")
 if [[ $SVPN_TEST_GROUP == setup ]]; then
     compose_file=$PWD/e2e/compose.setup.yaml
     compose_project=svpn-setup-test
     startup=(server)
+    compose_files=("$compose_file")
+elif [[ $SVPN_TEST_GROUP == ikev2 ]]; then
+    # The LAN of the IKEv2 group: a second interface for the client and a target
+    # behind it. Other groups keep the client with its single interface.
+    compose_files+=("$PWD/e2e/compose.ikev2.yaml")
+    startup+=(lan_target)
 fi
-compose=(docker compose -f "$compose_file" -p "$compose_project")
+for file in "${compose_files[@]}"; do
+    python3 e2e/preflight.py "$file"
+done
+compose_args=()
+for file in "${compose_files[@]}"; do
+    compose_args+=(-f "$file")
+done
+compose=(docker compose "${compose_args[@]}" -p "$compose_project")
 mkdir -p e2e/.work/artifacts
 export SVPN_TEST_ARTIFACTS
 SVPN_TEST_ARTIFACTS=$(mktemp -d "$PWD/e2e/.work/artifacts/run.XXXXXX")
