@@ -156,6 +156,8 @@ jobs:
             group: reselect
           - suite: integration
             group: recovery
+          - suite: integration
+            group: ikev2
           - suite: matrix
             group: udp
           - suite: matrix

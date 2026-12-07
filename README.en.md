@@ -228,6 +228,7 @@ Everything beyond the quick-start pair of servers is covered in
 - `fallback_sticky` — how the pool serves the remaining traffic;
 - `dns { mode = "exit" }` — resolving DNS at the exit the traffic will use;
 - `telegram_proxy` — accepting Telegram's MTProto connections with Fake TLS;
+- `ikev2` — an IKEv2 VPN server for phones and computers;
 - Country and ASN databases and their background auto-update
   (`auto_job_update`);
 - hooks and environment variables;

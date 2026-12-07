@@ -147,6 +147,7 @@ impl Bench {
             history_ts: None,
             dns: DnsState::new(&Default::default()),
             telegram: None,
+            ikev2: None,
         };
         Self {
             hub,

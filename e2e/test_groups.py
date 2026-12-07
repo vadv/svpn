@@ -16,6 +16,7 @@ import integration
 import matrix
 import suite_bootstrap
 import suite_dns
+import suite_ikev2
 import suite_jobs
 import suite_pool
 import suite_recovery
@@ -65,6 +66,14 @@ STICKY_DNS_BASELINE = """
 test_name_pin test_first_match_over_later_blocks test_failover_without_snapback
 test_ip_change_purges_stale_pins test_restart_forgets_pinned_owner
 """.split()
+IKEV2_BASELINE = """
+test_ikev2_phone_traffic_crosses_the_hub_with_the_default_suite
+test_ikev2_gcm_and_ecp256_suites_connect test_ikev2_an_rsa_chain_comes_in_fragments
+test_ikev2_every_dns_server_reaches_the_phone test_ikev2_wrong_password_is_refused
+test_ikev2_stats_line_counts_the_client
+test_ikev2_ike_sa_rekey_keeps_traffic
+test_ikev2_idle_client_answers_liveness_with_message_id_zero
+""".split()
 ZOMBIE_BASELINE = """
 test_zombie_storm_keeps_flows_moving test_zombie_silent_storm_reclaims_flow_slots
 test_failed_handshake_fails_fast
@@ -111,6 +120,7 @@ def integration_groups():
         "jobs": suite_jobs,
         "zombie": suite_zombie,
         "dns": suite_dns,
+        "ikev2": suite_ikev2,
     }
     assert set(suites) == set(integration.GROUPS)
     by_fn = {test: (group, name) for group, suite in suites.items() for name, test in suite.TESTS}
@@ -124,6 +134,7 @@ def integration_groups():
         + JOBS_BASELINE
         + ZOMBIE_BASELINE
         + DNS_BASELINE
+        + IKEV2_BASELINE
     )
     assert [by_fn[test][1] for test in tests] == original, "original order"
     assert [by_fn[test][0] for test in tests] == [owner for owner, _ in integration.TESTS]
@@ -148,6 +159,7 @@ def integration_groups():
         "jobs": 3,
         "zombie": 3,
         "dns": 3,
+        "ikev2": 8,
     }
     for group in ("all", *integration.GROUPS):
         expected = [test for owner, test in integration.TESTS if group in ("all", owner)]

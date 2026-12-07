@@ -276,6 +276,99 @@ traffic is not Telegram's.
 The periodic report has the counters: `telegram proxy: accepted N |
 rejected N | active N`.
 
+## VPN for phones and computers: IKEv2
+
+The client can act as an IKEv2 VPN server. A phone or a laptop connects with
+the VPN client built into its system. No app is needed. The device's traffic
+arrives in the client's tunnel and goes to an exit like the machine's own.
+
+The client accepts connections on UDP 500 and 4500 on every address. These
+ports must be open in the firewall and reachable from outside.
+
+Add the block:
+
+```hcl
+ikev2 {
+  identity  = "router.example.com"
+  cert_file = "/etc/ssl/acme/router.example.com.fullchain.pem"
+  key_file  = "/etc/ssl/acme/router.example.com.key"
+  clients   = "10.78.0.0/24"
+  dns       = ["192.168.0.1"]
+
+  user "anna" {
+    password_file = "/etc/svpn/ikev2-anna.pass"
+  }
+}
+```
+
+| Parameter | What it sets |
+| --- | --- |
+| `identity` | The server's name. The client checks that the certificate carries it |
+| `cert_file` | The server's certificate in PEM. The whole chain, the server's certificate first |
+| `key_file` | The certificate's private key in PEM |
+| `clients` | The network the devices get their addresses from |
+| `dns` | One to three DNS servers the devices receive |
+| `user "name"` | Who may connect. `password_file` holds one line with the password |
+
+Without the block the server is off. When any of the five parameters is set,
+all five are required, and at least one user.
+
+The key may be RSA or ECDSA P-256, in PKCS#8, PKCS#1 or SEC 1 form. A Let's
+Encrypt certificate works, and so does a self-signed one. The device must
+trust the certificate's issuer. For Let's Encrypt that needs no step.
+
+Settings on the device:
+
+| Field | Value |
+| --- | --- |
+| Type | IKEv2 |
+| Server | Address or domain of the machine with the client |
+| Remote ID | `identity` |
+| User name and password | The name of the `user` block and the password from its file |
+| Local ID | Anything |
+| Algorithms | Default |
+
+How a connection proceeds:
+
+1. The device and the client agree on algorithms and keys.
+2. The client shows its certificate and a signature. The device checks them.
+3. The device sends its name and password. The client checks them.
+4. The client gives the device an address of `clients` and the servers of `dns`.
+5. The device's traffic goes into the tunnel to the client, and from there to
+   an exit.
+
+AES-GCM and AES-CBC with SHA2-256 are supported, with 128 and 256 bit keys,
+and the Diffie-Hellman groups 14, 19, 31 and 2. The default suite of Android,
+iOS and macOS is among them.
+
+The devices' traffic follows the client's rules. `sticky` blocks,
+`via = local` and `fallback_sticky` act as for the machine's own traffic. At
+the exit every device comes from the client's address.
+
+To let a device reach the home network, add a `sticky` block with that
+network's addresses and `via = local`. Without it the traffic to the home
+network goes to an exit. The DNS server `192.168.0.1` of the example has to be
+in such a block too.
+
+Limits:
+
+- IPv4 only.
+- Connection by name and password. Device certificates are not accepted.
+- The `clients` network is from /16 to /29: from 65 534 down to 6 addresses for
+  the devices.
+- Each TCP connection of a device is held to 1280 byte segments. That leaves
+  room for the tunnel.
+- Rekeying the device's encryption keys works without PFS. With PFS it does
+  not.
+- When a device is silent for a minute, the client asks whether it is alive,
+  every twenty seconds, three times. Without an answer the session ends and
+  the address is free again.
+- The certificate and the key are read once at startup. Restart the client
+  after the certificate is renewed.
+
+The counters are in the periodic report: `ikev2: clients N | addresses N |
+connected N | refused N | in N pkt / N B | out N pkt / N B`.
+
 ## Country and ASN databases
 
 Both databases belong on the **client**, not on the VPSs. The directory and

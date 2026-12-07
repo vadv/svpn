@@ -69,6 +69,10 @@ pub struct ClientArgs {
     /// MTProto proxy for Telegram clients (config-file only); None keeps it off.
     #[arg(skip)]
     pub telegram_proxy: Option<crate::mtproxy::Settings>,
+    /// IKEv2 server for the VPN clients built into phones and computers
+    /// (config-file only); None keeps it off.
+    #[arg(skip)]
+    pub ikev2: Option<crate::ikev2::Settings>,
     #[command(flatten)]
     pub hooks: hooks::Args,
     #[command(flatten)]

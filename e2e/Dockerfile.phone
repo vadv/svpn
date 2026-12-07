@@ -1,0 +1,10 @@
+# A phone for the IKEv2 tests: strongSwan's IKEv2 client and the agent that
+# drives it. Separate from the test image so the VPN packages stay out of it.
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        strongswan-charon strongswan-swanctl strongswan-pki libcharon-extauth-plugins \
+        libstrongswan-standard-plugins libstrongswan-extra-plugins iproute2 iputils-ping \
+        python3 tcpdump openssl \
+    && rm -rf /var/lib/apt/lists/*
+COPY e2e/phone.py /e2e/phone.py
+ENTRYPOINT ["python3", "-u", "/e2e/phone.py"]

@@ -146,6 +146,7 @@ fn sticky_hub(blocks: Vec<StickyBlock>) -> Hub {
         history_ts: None,
         dns: Default::default(),
         telegram: None,
+        ikev2: None,
     }
 }
 

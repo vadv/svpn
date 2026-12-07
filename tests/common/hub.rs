@@ -88,5 +88,6 @@ pub fn dashboard_hub() -> Hub {
         history_ts: None,
         dns: Default::default(),
         telegram: None,
+        ikev2: None,
     }
 }

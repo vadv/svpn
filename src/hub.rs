@@ -55,6 +55,10 @@ pub const TUN_BATCH: usize = 32;
 
 /// Deadline one TUN flush batch shares; was a fresh timeout per packet.
 const TUN_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
+/// How often the IKEv2 server's timers run.
+const IKEV2_TICK: u32 = 1;
+/// Room for the largest datagram each of the IKEv2 sockets takes.
+const IKEV2_BUFFER: usize = 65535;
 
 /// One TUN flush batch: per-link delivery counters paired with each packet.
 type TunBatch = Vec<(Arc<Delivery>, Packet)>;
@@ -130,6 +134,9 @@ pub struct Extras {
     pub dns: Option<crate::dns::Settings>,
     /// MTProto proxy for Telegram clients; None keeps it off.
     pub telegram_proxy: Option<crate::mtproxy::Settings>,
+    /// IKEv2 server for the VPN clients built into phones and computers;
+    /// None keeps it off.
+    pub ikev2: Option<crate::ikev2::Settings>,
 }
 
 /// First-match decision for one destination.
@@ -198,6 +205,8 @@ pub struct Hub {
     pub dns: DnsState,
     /// Counters of the Telegram proxy; None when it is off.
     pub telegram: Option<Arc<crate::mtproxy::Stats>>,
+    /// The IKEv2 server with its UDP sockets; None when it is off.
+    pub ikev2: Option<crate::ikev2::Endpoint>,
 }
 
 impl Hub {
@@ -444,13 +453,13 @@ impl Hub {
                     if !self.local_current(&packet) {
                         return Ok(());
                     }
-                    let tun = tun
-                        .as_ref()
-                        .context("local-exit packet without client TUN")?;
                     // Same one-deadline flush as link packets: the packets
                     // already queued behind this one share its timer.
                     let (batch, deferred) = self.local_batch(delivery, packet);
-                    self.flush_tun_batch(tun, &batch).await?;
+                    match tun.as_ref() {
+                        Some(tun) => self.flush_tun_batch(tun, &batch).await?,
+                        None => self.flush_without_tun(batch)?,
+                    }
                     match deferred {
                         Some(next) => {
                             event = next;
@@ -648,6 +657,14 @@ impl Hub {
                 get(&stats.active)
             ));
         }
+        if let Some(endpoint) = &self.ikev2 {
+            report.push('\n');
+            report.push_str(&crate::ikev2::report(
+                &endpoint.server.stats,
+                endpoint.server.clients().len(),
+                endpoint.server.addresses_taken(),
+            ));
+        }
         for line in per_link {
             report.push('\n');
             report.push_str(&line);
@@ -755,11 +772,13 @@ impl Hub {
                         );
                         return Ok(());
                     }
-                    let tun = tun.as_ref().context("ready server without client TUN")?;
                     // Flush the packets already queued behind this one under a
                     // single deadline: one timer per batch, not one per packet.
                     let (batch, deferred) = self.tun_batch((delivery, packet));
-                    self.flush_tun_batch(tun, &batch).await?;
+                    match tun.as_ref() {
+                        Some(tun) => self.flush_tun_batch(tun, &batch).await?,
+                        None => self.flush_without_tun(batch)?,
+                    }
                     match deferred {
                         Some((next_epoch, next_event)) => {
                             epoch = next_epoch;
@@ -822,6 +841,13 @@ impl Hub {
         let sleep = tokio::time::sleep_until(Instant::now() + TUN_WRITE_TIMEOUT);
         tokio::pin!(sleep);
         for (delivery, packet) in batch {
+            if self.hand_to_client(&packet.bytes) {
+                finish_write(delivery, packet.bytes.len(), Some(Ok(packet.bytes.len())))?;
+                if let Some(parsed) = packet::parse(&packet.bytes, false) {
+                    self.routes.record(parsed.flow, 0, packet.bytes.len());
+                }
+                continue;
+            }
             let result = std::future::poll_fn(|cx| match sleep.as_mut().poll(cx) {
                 Poll::Ready(()) => Poll::Ready(None),
                 Poll::Pending => tun.poll_send(cx, &packet.bytes).map(Some),
@@ -1055,6 +1081,10 @@ impl Hub {
             .as_ref()
             .and_then(|_| report_timer(SNAPSHOT_INTERVAL));
         let mut history_timer = self.history.as_ref().map(|_| history::deadline());
+        let mut ikev2_timer = self.ikev2.as_ref().and_then(|_| report_timer(IKEV2_TICK));
+        let ikev2_room = self.ikev2.as_ref().map_or(0, |_| IKEV2_BUFFER);
+        let mut ikev2_500 = vec![0u8; ikev2_room];
+        let mut ikev2_4500 = vec![0u8; ikev2_room];
         loop {
             let retry_at = self.pool.next_retry();
             let dns_due = self.dns_deadline();
@@ -1074,7 +1104,9 @@ impl Hub {
                     ensure!(length != 0, "client TUN closed");
                     let local =
                         (*self.pair.borrow()).map_or(params.tun_addr, |(client, _)| client);
-                    if let Some(reset) = self.dispatch(&buffer[..length], local)? {
+                    if let Some(reset) = self.dispatch(&buffer[..length], local)?
+                        && !self.hand_to_client(&reset)
+                    {
                         let tun = tun.as_ref().context("TCP reset without client TUN")?;
                         let result =
                             tokio::time::timeout(TUN_WRITE_TIMEOUT, tun.send(&reset)).await;
@@ -1086,6 +1118,41 @@ impl Hub {
                     let (epoch, event) = event.context("server event channel stopped")?;
                     self.handle_event(epoch, event, tun, &params, &mut started, hooks).await?;
                     self.flush_dns(tun).await?;
+                }
+                read = async {
+                    match &self.ikev2 {
+                        Some(endpoint) => endpoint.port_500().recv_from(&mut ikev2_500).await,
+                        None => std::future::pending::<std::io::Result<(usize, SocketAddr)>>().await,
+                    }
+                }, if self.ikev2.is_some() => {
+                    let (length, from) = read.context("read ikev2 udp 500")?;
+                    let local = (*self.pair.borrow()).map_or(params.tun_addr, |(client, _)| client);
+                    self.ikev2_datagram(from, 500, &ikev2_500[..length], tun, local, from)
+                        .await?;
+                }
+                read = async {
+                    match &self.ikev2 {
+                        Some(endpoint) => endpoint.port_4500().recv_from(&mut ikev2_4500).await,
+                        None => std::future::pending::<std::io::Result<(usize, SocketAddr)>>().await,
+                    }
+                }, if self.ikev2.is_some() => {
+                    let (length, from) = read.context("read ikev2 udp 4500")?;
+                    let local = (*self.pair.borrow()).map_or(params.tun_addr, |(client, _)| client);
+                    self.ikev2_datagram(from, 4500, &ikev2_4500[..length], tun, local, from)
+                        .await?;
+                }
+                _ = async {
+                    match &mut ikev2_timer {
+                        Some(timer) => {
+                            timer.tick().await;
+                        }
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Some(endpoint) = &mut self.ikev2 {
+                        endpoint.tick(std::time::Instant::now());
+                    }
+                    self.ikev2_events();
                 }
                 update = async {
                     match &mut self.sticky_updates {
@@ -1230,13 +1297,104 @@ impl Hub {
 
     /// DNS replies queued by the last packet or event go to the TUN under
     /// the batch deadline; without a client TUN they are lost like any other.
+    /// A drained batch with no client TUN: what answers a VPN client's flow
+    /// goes into its tunnel, the rest is dropped. Only the IKEv2 server makes
+    /// the hub a router without its TUN.
+    fn flush_without_tun(&mut self, batch: TunBatch) -> Result<()> {
+        ensure!(self.ikev2.is_some(), "ready server without client TUN");
+        for (delivery, packet) in batch {
+            let sent = self.hand_to_client(&packet.bytes);
+            finish_write(
+                &delivery,
+                packet.bytes.len(),
+                sent.then_some(Ok(packet.bytes.len())),
+            )?;
+            if sent && let Some(parsed) = packet::parse(&packet.bytes, false) {
+                self.routes.record(parsed.flow, 0, packet.bytes.len());
+            }
+        }
+        Ok(())
+    }
+
+    /// A packet of the hub's on its way to the client TUN: taken when it
+    /// answers a VPN client's flow, and sent into the tunnel instead.
+    fn hand_to_client(&mut self, packet: &[u8]) -> bool {
+        self.ikev2
+            .as_mut()
+            .is_some_and(|endpoint| endpoint.returns(packet, std::time::Instant::now()))
+    }
+
+    /// One datagram of a VPN client's. Its packets go to the flow router like
+    /// the host's own, and what a reset or a DNS answer brings goes back.
+    pub async fn ikev2_datagram(
+        &mut self,
+        from: SocketAddr,
+        port: u16,
+        datagram: &[u8],
+        tun: &mut Option<AsyncDevice>,
+        local: Ipv4Addr,
+        peer: SocketAddr,
+    ) -> Result<()> {
+        let events = {
+            let Some(endpoint) = self.ikev2.as_mut() else {
+                return Ok(());
+            };
+            // The hub's address is the one the flows leave from.
+            endpoint.server.set_hub(local);
+            endpoint.handle(from, port, datagram, std::time::Instant::now())
+        };
+        for event in events {
+            match event {
+                crate::ikev2::Event::Packet(bytes) => {
+                    if let Some(reset) = self.dispatch(&bytes, local)? {
+                        self.hand_to_client(&reset);
+                    }
+                }
+                crate::ikev2::Event::Connected { address, user, .. } => {
+                    crate::info!("ikev2: {user} connected from {peer} with {address}");
+                }
+                crate::ikev2::Event::Disconnected {
+                    address,
+                    user,
+                    reason,
+                    ..
+                } => {
+                    crate::info!(
+                        "ikev2: {user} disconnected from {peer} ({reason}), {address} released"
+                    );
+                }
+            }
+        }
+        self.flush_dns(tun).await
+    }
+
+    /// The session events the IKEv2 timers raised, said out loud.
+    fn ikev2_events(&mut self) {
+        let Some(endpoint) = self.ikev2.as_mut() else {
+            return;
+        };
+        for event in endpoint.events() {
+            if let crate::ikev2::Event::Disconnected {
+                address,
+                user,
+                reason,
+                ..
+            } = event
+            {
+                crate::info!("ikev2: {user} disconnected ({reason}), {address} released");
+            }
+        }
+    }
+
     async fn flush_dns(&mut self, tun: &mut Option<AsyncDevice>) -> Result<()> {
         let replies = self.dns_replies();
         match tun.as_ref() {
             Some(tun) if !replies.is_empty() => self.flush_tun_batch(tun, &replies).await,
             _ => {
-                for (delivery, _) in &replies {
-                    delivery.dropped();
+                for (delivery, packet) in replies {
+                    if !self.hand_to_client(&packet.bytes) {
+                        delivery.dropped();
+                    }
                 }
                 Ok(())
             }
@@ -1259,6 +1417,12 @@ impl Hub {
                 && packet::parse(&packet.bytes, false).is_some_and(|p| p.is_rst)
                 && let Some(tun) = tun.as_ref()
             {
+                if self.hand_to_client(&packet.bytes) {
+                    if let Some(parsed) = packet::parse(&packet.bytes, false) {
+                        self.routes.record(parsed.flow, 0, packet.bytes.len());
+                    }
+                    continue;
+                }
                 let result = tokio::time::timeout(TUN_WRITE_TIMEOUT, tun.send(&packet.bytes)).await;
                 if matches!(result, Ok(Ok(n)) if n == packet.bytes.len())
                     && let Some(parsed) = packet::parse(&packet.bytes, false)
@@ -1481,7 +1645,9 @@ pub async fn run(
         stats_db,
         dns,
         telegram_proxy,
+        ikev2,
     } = extras;
+    let hub_addr = servers[0].tun_addr;
     let GeoExits {
         geo,
         country,
@@ -1547,8 +1713,18 @@ pub async fn run(
         }
         None => None,
     };
+    let ikev2 = match ikev2 {
+        Some(settings) => {
+            let server = settings.load(hub_addr)?;
+            let endpoint = crate::ikev2::Endpoint::bind(server).await?;
+            crate::info!("ikev2: udp 500 and 4500, clients {}", settings.clients);
+            Some(endpoint)
+        }
+        None => None,
+    };
     let mut hub = Hub {
         dns,
+        ikev2,
         telegram: telegram_proxy.as_ref().map(|(stats, _)| stats.clone()),
         geo,
         country,
