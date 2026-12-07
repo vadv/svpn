@@ -21,7 +21,8 @@ struct RouteEntry {
 /// Маршруты IPv4 хоста: выбор интерфейса по самому специфичному префиксу.
 #[derive(Clone, Debug)]
 pub struct RouteTable {
-    default_device: String,
+    /// Интерфейс default-маршрута; его может не быть (у хоста без выхода наружу).
+    default_device: Option<String>,
     entries: Vec<RouteEntry>,
 }
 
@@ -78,8 +79,11 @@ impl RouteTable {
                 device: device.to_owned(),
             });
         }
+        if default.is_none() && entries.is_empty() {
+            return None;
+        }
         Some(RouteTable {
-            default_device: default?.1,
+            default_device: default.map(|(_, device)| device),
             entries,
         })
     }
@@ -87,8 +91,9 @@ impl RouteTable {
     #[cfg(target_os = "linux")]
     pub fn load(tun: &str) -> Result<Self> {
         let text = std::fs::read_to_string("/proc/net/route").context("read /proc/net/route")?;
-        RouteTable::parse(&text, tun)
-            .with_context(|| format!("no default route outside {tun} in /proc/net/route"))
+        RouteTable::parse(&text, tun).with_context(|| {
+            format!("no IPv4 route outside {tun} in /proc/net/route — local egress unknown")
+        })
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -96,23 +101,25 @@ impl RouteTable {
         bail!("local-proxy route detection requires Linux (/proc/net/route)")
     }
 
-    pub fn default_device(&self) -> &str {
-        &self.default_device
+    pub fn default_device(&self) -> Option<&str> {
+        self.default_device.as_deref()
     }
 
-    /// Интерфейс для адреса: longest prefix, затем наименьшая метрика.
-    pub fn device_for(&self, ip: std::net::Ipv4Addr) -> &str {
+    /// Интерфейс для адреса: longest prefix, затем наименьшая метрика, а без
+    /// совпавшего маршрута — default. `None`: адресу некуда уйти с этой машины.
+    pub fn device_for(&self, ip: std::net::Ipv4Addr) -> Option<&str> {
         let ip = u32::from(ip);
         self.entries
             .iter()
             .filter(|entry| ip & entry.mask == entry.destination)
             .min_by_key(|entry| (Reverse(entry.mask.count_ones()), entry.metric))
-            .map_or(&self.default_device, |entry| &entry.device)
+            .map(|entry| entry.device.as_str())
+            .or(self.default_device())
     }
 
     /// Устройства, которые могут понадобиться исходящим потокам.
     pub fn devices(&self) -> Vec<&str> {
-        let mut devices = vec![self.default_device()];
+        let mut devices: Vec<&str> = self.default_device().into_iter().collect();
         for entry in &self.entries {
             if !devices.contains(&entry.device.as_str()) {
                 devices.push(&entry.device);
@@ -125,7 +132,7 @@ impl RouteTable {
 /// Интерфейс default-маршрута с минимальной метрикой, кроме TUN и loopback.
 #[cfg(target_os = "linux")]
 pub fn parse_route_table(text: &str, skip: &str) -> Option<String> {
-    Some(RouteTable::parse(text, skip)?.default_device)
+    RouteTable::parse(text, skip)?.default_device()
 }
 
 #[cfg(target_os = "linux")]

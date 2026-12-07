@@ -597,10 +597,54 @@ br-lan 0000A8C0 00000000 0001 0 0 0 00FFFFFF 0 0 0
 brvm 0015A8C0 00000000 0001 0 0 0 00FFFFFF 0 0 0
 ";
     let routes = RouteTable::parse(table, "svpn0").unwrap();
-    assert_eq!(routes.default_device(), "pppoe-rt");
-    assert_eq!(routes.device_for("8.8.8.8".parse().unwrap()), "pppoe-rt");
-    assert_eq!(routes.device_for("10.239.220.10".parse().unwrap()), "eth1");
-    assert_eq!(routes.device_for("192.168.0.10".parse().unwrap()), "br-lan");
-    assert_eq!(routes.device_for("192.168.21.10".parse().unwrap()), "brvm");
+    assert_eq!(routes.default_device(), Some("pppoe-rt"));
+    assert_eq!(
+        routes.device_for("8.8.8.8".parse().unwrap()),
+        Some("pppoe-rt")
+    );
+    assert_eq!(
+        routes.device_for("10.239.220.10".parse().unwrap()),
+        Some("eth1")
+    );
+    assert_eq!(
+        routes.device_for("192.168.0.10".parse().unwrap()),
+        Some("br-lan")
+    );
+    assert_eq!(
+        routes.device_for("192.168.21.10".parse().unwrap()),
+        Some("brvm")
+    );
     assert!(routes.devices().contains(&"br-lan"));
+}
+
+#[test]
+fn route_table_without_a_default_still_routes_connected_networks() {
+    use svpn::local_proxy::egress::RouteTable;
+
+    // The CI runner's client: an internal Docker network has no default route.
+    // The LAN case used to switch the local exit off for want of one.
+    let table = "\
+Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT
+eth0 004D1EAC 00000000 0001 0 0 0 00FFFFFF 0 0 0
+eth1 00581EAC 00000000 0001 0 0 0 00FFFFFF 0 0 0
+";
+    let routes = RouteTable::parse(table, "svpn0").unwrap();
+    assert_eq!(routes.default_device(), None);
+    assert_eq!(
+        routes.device_for("172.30.88.10".parse().unwrap()),
+        Some("eth1")
+    );
+    assert_eq!(
+        routes.device_for("172.30.77.4".parse().unwrap()),
+        Some("eth0")
+    );
+    assert_eq!(routes.device_for("8.8.8.8".parse().unwrap()), None);
+    assert_eq!(routes.devices(), vec!["eth0", "eth1"]);
+
+    // Nothing at all outside the TUN: no table, and the local exit stays off.
+    let only_tun = "\
+Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT
+svpn0 00000000 00000000 0001 0 0 0 00000000 0 0 0
+";
+    assert!(RouteTable::parse(only_tun, "svpn0").is_none());
 }

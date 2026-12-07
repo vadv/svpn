@@ -133,10 +133,14 @@ struct Routing {
 impl Routing {
     fn automatic(tun: &str) -> Result<Self> {
         let table = egress::RouteTable::load(tun)?;
-        crate::info!(
-            "local-proxy: default egress via {} (tun {tun})",
-            table.default_device()
-        );
+        match table.default_device() {
+            Some(device) => {
+                crate::info!("local-proxy: default egress via {device} (tun {tun})");
+            }
+            None => crate::info!(
+                "local-proxy: no default route (tun {tun}); only connected networks are reachable"
+            ),
+        }
         Ok(Routing {
             table: Some(table),
             fixed: None,
@@ -152,7 +156,7 @@ impl Routing {
 
     fn device_for(&self, target: IpAddr) -> Option<String> {
         match (&self.table, target) {
-            (Some(table), IpAddr::V4(ip)) => Some(table.device_for(ip).to_owned()),
+            (Some(table), IpAddr::V4(ip)) => table.device_for(ip).map(str::to_owned),
             (Some(_), IpAddr::V6(_)) => None,
             (None, _) => self.fixed.clone(),
         }
