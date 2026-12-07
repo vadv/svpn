@@ -24,14 +24,27 @@ esac
 cd "$(dirname "$0")/.."
 compose_file=$PWD/compose.yaml
 compose_project=svpn-test
-startup=(server server2 target target_by dns files phone lan_target)
+startup=(server server2 target target_by dns files phone)
+compose_files=("$compose_file")
 if [[ $SVPN_TEST_GROUP == setup ]]; then
     compose_file=$PWD/e2e/compose.setup.yaml
     compose_project=svpn-setup-test
     startup=(server)
+    compose_files=("$compose_file")
+elif [[ $SVPN_TEST_GROUP == ikev2 ]]; then
+    # The LAN of the IKEv2 group: a second interface for the client and a target
+    # behind it. Other groups keep the client with its single interface.
+    compose_files+=("$PWD/e2e/compose.ikev2.yaml")
+    startup+=(lan_target)
 fi
-python3 e2e/preflight.py "$compose_file"
-compose=(docker compose -f "$compose_file" -p "$compose_project")
+for file in "${compose_files[@]}"; do
+    python3 e2e/preflight.py "$file"
+done
+compose_args=()
+for file in "${compose_files[@]}"; do
+    compose_args+=(-f "$file")
+done
+compose=(docker compose "${compose_args[@]}" -p "$compose_project")
 mkdir -p e2e/.work/artifacts
 export SVPN_TEST_ARTIFACTS
 SVPN_TEST_ARTIFACTS=$(mktemp -d "$PWD/e2e/.work/artifacts/run.XXXXXX")

@@ -17,12 +17,17 @@ import time
 
 case = os.environ['ARTIFACT_CASE']
 root = pathlib.Path.cwd()
-assert sys.argv[1:3] == ['compose', '-f'], 'Compose file must be explicit'
-assert pathlib.Path(sys.argv[3]).resolve() == root / 'compose.yaml'
-assert sys.argv[4:6] == ['-p', 'svpn-test'], 'Compose project must be explicit'
-command = sys.argv[6]
+assert sys.argv[1] == 'compose', 'docker compose must be explicit'
+args = sys.argv[2:]
+files = []
+while args and args[0] == '-f':
+    files.append(pathlib.Path(args[1]).resolve())
+    args = args[2:]
+assert files and files[0] == root / 'compose.yaml', 'Compose files must be explicit, the base file first'
+assert args[:2] == ['-p', 'svpn-test'], 'Compose project must be explicit'
+command = args[2]
 with (root / 'calls').open('a') as out:
-    out.write(' '.join(['compose', *sys.argv[6:]]) + ' group=' + os.environ['SVPN_TEST_GROUP'] + '\\n')
+    out.write(' '.join(['compose', *args[2:]]) + ' group=' + os.environ['SVPN_TEST_GROUP'] + '\\n')
 print('docker ' + command, flush=True)
 if command == 'build' and case == 'build-fails':
     sys.exit(23)
@@ -61,8 +66,11 @@ def check(case, status, args=()):
         (root / "bin").mkdir()
         shutil.copy2(pathlib.Path(__file__).with_name("run.sh"), root / "e2e/run.sh")
         shutil.copy2(pathlib.Path(__file__).with_name("preflight.py"), root / "e2e/preflight.py")
-        # The wrapper checks the Compose file against the host before Docker.
-        shutil.copy2(pathlib.Path(__file__).parent.parent / "compose.yaml", root / "compose.yaml")
+        # The wrapper checks every Compose file against the host before Docker.
+        here = pathlib.Path(__file__).parent
+        shutil.copy2(here.parent / "compose.yaml", root / "compose.yaml")
+        shutil.copy2(here / "compose.ikev2.yaml", root / "e2e/compose.ikev2.yaml")
+        shutil.copy2(here / "compose.setup.yaml", root / "e2e/compose.setup.yaml")
         docker = root / "bin/docker"
         docker.write_text(DOCKER)
         docker.chmod(0o755)

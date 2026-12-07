@@ -463,24 +463,35 @@ def preflight_subnet_overlap():
     """The harness must refuse a Compose file that overlaps a real host network."""
     import preflight
 
-    compose = pathlib.Path(__file__).parent.parent.joinpath("compose.yaml").read_text()
+    e2e = pathlib.Path(__file__).parent
+    compose = (e2e.parent / "compose.yaml").read_text()
+    lan = (e2e / "compose.ikev2.yaml").read_text()
     # The incident: the home LAN declared as a test network on a machine on it.
     home = [("en0", "192.168.0.30/24")]
-    incident = compose.replace("172.30.88.0/24", "192.168.0.0/24").replace("172.30.88.2", "192.168.0.1")
+    incident = lan.replace("172.30.88.0/24", "192.168.0.0/24").replace("172.30.88.2", "192.168.0.1")
     hosts = [(name, __import__("ipaddress").ip_network(network, strict=False)) for name, network in home]
     found = preflight.overlaps(incident, hosts)
     assert [(name, str(network)) for name, network in found] == [("en0", "192.168.0.0/24")], found
     # The fixed subnets do not touch that network, and fixed addresses count too.
     assert preflight.overlaps(compose, hosts) == []
+    assert preflight.overlaps(lan, hosts) == []
     inside = preflight.overlaps(
         "networks:\n  x:\n    ipam:\n      config:\n        - subnet: 192.168.0.0/24\n", hosts
     )
     assert inside == hosts
     fixed = preflight.overlaps("    ipv4_address: 192.168.0.20\n", hosts)
     assert fixed == hosts
-    # The run script calls it before anything touches Docker.
-    script = pathlib.Path(__file__).with_name("run.sh").read_text()
+    # The run script checks every Compose file before anything touches Docker,
+    # and the LAN overlay with its second client interface is ikev2's alone.
+    script = (e2e / "run.sh").read_text()
     assert script.index("preflight.py") < script.index("docker compose"), "preflight must come first"
+    assert "compose.ikev2.yaml" in script and "lan_target" in script
+    assert "SVPN_TEST_GROUP == ikev2" in script, "the LAN overlay is bound to the ikev2 group"
+    base = (e2e.parent / "compose.yaml").read_text()
+    assert "lan_target" not in base and "172.30.88" not in base, (
+        "other groups keep the single-interface client"
+    )
+    assert "ip route replace default" not in base, "the client starts with the harness's own command"
     print("PASS preflight: Compose subnets that overlap the host's networks are refused")
 
 
