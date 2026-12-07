@@ -19,8 +19,8 @@ use crate::packet;
 /// kernel hands out to sockets, and away from the pool's lock ports.
 pub const PORT_RANGE: RangeInclusive<u16> = 20000..=24999;
 /// Segment size the clients' TCP connections are held to, so that a full
-/// segment still fits the tunnel inside a 1400-byte path.
-pub const MSS: u16 = 1280;
+/// segment fits IKEv2/ESP/UDP even inside a 1280-byte mobile path.
+pub const MSS: u16 = 1200;
 /// A mapping nobody uses for this long is dropped.
 pub const IDLE: Duration = Duration::from_secs(1800);
 /// When the range is exhausted, a mapping idle at least this long gives way.

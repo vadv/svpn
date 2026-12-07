@@ -364,7 +364,7 @@ Limits:
 - Connection by name and password. Device certificates are not accepted.
 - The `clients` network is from /16 to /29: from 65 534 down to 6 addresses for
   the devices.
-- Each TCP connection of a device is held to 1280 byte segments. That leaves
+- Each TCP connection of a device is held to 1200 byte segments. That leaves
   room for the tunnel.
 - Rekeying the device's encryption keys works without PFS. With PFS it does
   not.
