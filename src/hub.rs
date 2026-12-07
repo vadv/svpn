@@ -1716,7 +1716,8 @@ pub async fn run(
     let ikev2 = match ikev2 {
         Some(settings) => {
             let server = settings.load(hub_addr)?;
-            let endpoint = crate::ikev2::Endpoint::bind(server).await?;
+            let tun = servers[0].tun_name.as_deref().unwrap_or("svpn0");
+            let endpoint = crate::ikev2::Endpoint::bind(server, tun).await?;
             crate::info!("ikev2: udp 500 and 4500, clients {}", settings.clients);
             Some(endpoint)
         }
