@@ -1,4 +1,4 @@
-Cargo.lock sha256: 6d3eb98220c1558cc96c24eb073ab41e5bb3a02b48109242b6ec00981646c150
+Cargo.lock sha256: 6de44112b837364990ac15cbd54fb54b8a75025fcf353e2eb76d57f0976370c3
 THIRD-PARTY NOTICES — SVPN v0.2.0
 Prepared from the union of the three release target dependency graphs.
 Some notices cover source components not linked into every binary.
