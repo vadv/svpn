@@ -24,12 +24,13 @@ esac
 cd "$(dirname "$0")/.."
 compose_file=$PWD/compose.yaml
 compose_project=svpn-test
-startup=(server server2 target target_by dns files phone)
+startup=(server server2 target target_by dns files phone lan_target)
 if [[ $SVPN_TEST_GROUP == setup ]]; then
     compose_file=$PWD/e2e/compose.setup.yaml
     compose_project=svpn-setup-test
     startup=(server)
 fi
+python3 e2e/preflight.py "$compose_file"
 compose=(docker compose -f "$compose_file" -p "$compose_project")
 mkdir -p e2e/.work/artifacts
 export SVPN_TEST_ARTIFACTS

@@ -73,6 +73,7 @@ test_ikev2_every_dns_server_reaches_the_phone test_ikev2_wrong_password_is_refus
 test_ikev2_stats_line_counts_the_client
 test_ikev2_ike_sa_rekey_keeps_traffic
 test_ikev2_idle_client_answers_liveness_with_message_id_zero
+test_ikev2_client_reaches_lan_and_keeps_exit_rules
 """.split()
 ZOMBIE_BASELINE = """
 test_zombie_storm_keeps_flows_moving test_zombie_silent_storm_reclaims_flow_slots
@@ -159,7 +160,7 @@ def integration_groups():
         "jobs": 3,
         "zombie": 3,
         "dns": 3,
-        "ikev2": 8,
+        "ikev2": 9,
     }
     for group in ("all", *integration.GROUPS):
         expected = [test for owner, test in integration.TESTS if group in ("all", owner)]
@@ -458,6 +459,31 @@ def shell_groups():
     print("PASS shell selection, matrix routing and fail-fast validation")
 
 
+def preflight_subnet_overlap():
+    """The harness must refuse a Compose file that overlaps a real host network."""
+    import preflight
+
+    compose = pathlib.Path(__file__).parent.parent.joinpath("compose.yaml").read_text()
+    # The incident: the home LAN declared as a test network on a machine on it.
+    home = [("en0", "192.168.0.30/24")]
+    incident = compose.replace("172.30.88.0/24", "192.168.0.0/24").replace("172.30.88.2", "192.168.0.1")
+    hosts = [(name, __import__("ipaddress").ip_network(network, strict=False)) for name, network in home]
+    found = preflight.overlaps(incident, hosts)
+    assert [(name, str(network)) for name, network in found] == [("en0", "192.168.0.0/24")], found
+    # The fixed subnets do not touch that network, and fixed addresses count too.
+    assert preflight.overlaps(compose, hosts) == []
+    inside = preflight.overlaps(
+        "networks:\n  x:\n    ipam:\n      config:\n        - subnet: 192.168.0.0/24\n", hosts
+    )
+    assert inside == hosts
+    fixed = preflight.overlaps("    ipv4_address: 192.168.0.20\n", hosts)
+    assert fixed == hosts
+    # The run script calls it before anything touches Docker.
+    script = pathlib.Path(__file__).with_name("run.sh").read_text()
+    assert script.index("preflight.py") < script.index("docker compose"), "preflight must come first"
+    print("PASS preflight: Compose subnets that overlap the host's networks are refused")
+
+
 if __name__ == "__main__":
     integration_groups()
     dnsserver_wire_selftest()
@@ -470,4 +496,5 @@ if __name__ == "__main__":
     local_exit_cleanup_requires_ownership()
     flow_cleanup_statistics()
     invalid_groups()
+    preflight_subnet_overlap()
     shell_groups()

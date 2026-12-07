@@ -96,11 +96,12 @@ sticky "home" {
 ### `via = local`: как устроен локальный egress
 
 Второй TUN не создаётся. Локальный egress — прокси внутри `serve`: TCP- и
-UDP-потоки терминируются userspace-стеком, ICMP echo — одним RAW-сокетом
-(identifier переписывается на proxy-id). Исходящие сокеты привязаны к
-WAN-интерфейсу (`SO_BINDTODEVICE`), интерфейс выбирается автоматически по
-таблице маршрутов; NAT и nftables на клиенте не нужны. Серверные hooks на
-VPS работают как раньше.
+UDP-потоки терминируются userspace-стеком, ICMP echo — RAW-сокетами на нужных
+интерфейсах (identifier переписывается на proxy-id). Исходящие сокеты
+привязаны через `SO_BINDTODEVICE` к интерфейсу, который выбирается по самому
+специфичному маршруту назначения в `/proc/net/route`: connected LAN идёт через
+свой интерфейс, остальное — через default-route WAN, а TUN исключается. NAT и
+nftables на клиенте не нужны. Серверные hooks на VPS работают как раньше.
 
 Принятые решения:
 
@@ -283,6 +284,12 @@ rejected N | active N`.
 Добавьте блок:
 
 ```hcl
+# Подключённая LAN идёт напрямую; остальное — по правилам выхода SVPN.
+sticky "home" {
+  ips = ["192.168.0.0/24"]
+  via = local
+}
+
 ikev2 {
   identity  = "router.example.com"
   cert_file = "/etc/ssl/acme/router.example.com.fullchain.pem"

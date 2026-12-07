@@ -84,7 +84,7 @@ def restart_charon():
     start_charon()
 
 
-def write_config(user, password, ike, esp):
+def write_config(user, password, ike, esp, remote_ts):
     CONFIG.write_text(
         "connections {\n"
         "   phone {\n"
@@ -109,9 +109,9 @@ def write_config(user, password, ike, esp):
         "         all {\n"
         f"            esp_proposals = {esp}\n"
         "            local_ts = dynamic\n"
-        # Only the target goes into the tunnel: the hub itself and the
+        # Only selected destinations go into the tunnel: the hub itself and
         # other containers stay on the network they share with this one.
-        f"            remote_ts = {TARGET}/32\n"
+        f"            remote_ts = {remote_ts}\n"
         "         }\n"
         "      }\n"
         "   }\n"
@@ -134,6 +134,7 @@ def connect(op):
         op.get("password", "secret"),
         op.get("ike", DEFAULT_IKE),
         op.get("esp", DEFAULT_ESP),
+        op.get("remote_ts", f"{TARGET}/32"),
     )
     LOG.write_text("")
     loaded = run("swanctl", "--load-all")

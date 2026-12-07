@@ -1,8 +1,8 @@
-//! Egress в WAN: определение интерфейса по умолчанию и привязка сокетов
-//! `SO_BINDTODEVICE`, чтобы исходящие потоки не заворачивались обратно в TUN
-//! (маршруты /1 перекрывают default и без привязки съели бы весь трафик).
+//! Egress по маршруту назначения: `SO_BINDTODEVICE` не даёт потокам
+//! заворачиваться обратно в TUN (/1 перекрывают default), а connected LAN
+//! идёт через свой интерфейс, а не через default-route WAN.
 
-use std::{io, net::SocketAddr, time::Duration};
+use std::{cmp::Reverse, io, net::SocketAddr, time::Duration};
 
 #[cfg(target_os = "linux")]
 use anyhow::Context;
@@ -10,38 +10,127 @@ use anyhow::Result;
 #[cfg(not(target_os = "linux"))]
 use anyhow::bail;
 
-/// Парсинг `/proc/net/route`: интерфейс default-маршрута с минимальной
-/// метрикой, кроме `skip` (TUN) и loopback. Колонки (hex): Iface Destination
-/// Gateway Flags RefCnt Use Metric …
+#[derive(Clone, Debug)]
+struct RouteEntry {
+    destination: u32,
+    mask: u32,
+    metric: u32,
+    device: String,
+}
+
+/// Маршруты IPv4 хоста: выбор интерфейса по самому специфичному префиксу.
+#[derive(Clone, Debug)]
+pub struct RouteTable {
+    default_device: String,
+    entries: Vec<RouteEntry>,
+}
+
+impl RouteTable {
+    /// Разбор `/proc/net/route`. Адреса и маски там little-endian hex.
+    pub fn parse(text: &str, skip: &str) -> Option<Self> {
+        let mut default: Option<(u32, String)> = None;
+        let mut entries = Vec::new();
+        for line in text.lines().skip(1) {
+            let mut fields = line.split_whitespace();
+            let (
+                Some(device),
+                Some(destination),
+                Some(_gateway),
+                Some(_flags),
+                Some(_refcnt),
+                Some(_use),
+                Some(metric),
+                Some(mask),
+            ) = (
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+            )
+            else {
+                continue;
+            };
+            if device == skip || device == "lo" {
+                continue;
+            }
+            let (Ok(destination), Ok(mask), Ok(metric)) = (
+                u32::from_str_radix(destination, 16).map(u32::swap_bytes),
+                u32::from_str_radix(mask, 16).map(u32::swap_bytes),
+                u32::from_str_radix(metric, 16),
+            ) else {
+                continue;
+            };
+            if mask == 0
+                && default
+                    .as_ref()
+                    .is_none_or(|(current, _)| metric < *current)
+            {
+                default = Some((metric, device.to_owned()));
+            }
+            entries.push(RouteEntry {
+                destination: destination & mask,
+                mask,
+                metric,
+                device: device.to_owned(),
+            });
+        }
+        Some(RouteTable {
+            default_device: default?.1,
+            entries,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn load(tun: &str) -> Result<Self> {
+        let text = std::fs::read_to_string("/proc/net/route").context("read /proc/net/route")?;
+        RouteTable::parse(&text, tun)
+            .with_context(|| format!("no default route outside {tun} in /proc/net/route"))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn load(_tun: &str) -> Result<Self> {
+        bail!("local-proxy route detection requires Linux (/proc/net/route)")
+    }
+
+    pub fn default_device(&self) -> &str {
+        &self.default_device
+    }
+
+    /// Интерфейс для адреса: longest prefix, затем наименьшая метрика.
+    pub fn device_for(&self, ip: std::net::Ipv4Addr) -> &str {
+        let ip = u32::from(ip);
+        self.entries
+            .iter()
+            .filter(|entry| ip & entry.mask == entry.destination)
+            .min_by_key(|entry| (Reverse(entry.mask.count_ones()), entry.metric))
+            .map_or(&self.default_device, |entry| &entry.device)
+    }
+
+    /// Устройства, которые могут понадобиться исходящим потокам.
+    pub fn devices(&self) -> Vec<&str> {
+        let mut devices = vec![self.default_device()];
+        for entry in &self.entries {
+            if !devices.contains(&entry.device.as_str()) {
+                devices.push(&entry.device);
+            }
+        }
+        devices
+    }
+}
+
+/// Интерфейс default-маршрута с минимальной метрикой, кроме TUN и loopback.
 #[cfg(target_os = "linux")]
 pub fn parse_route_table(text: &str, skip: &str) -> Option<String> {
-    let mut best: Option<(u32, String)> = None;
-    for line in text.lines().skip(1) {
-        let mut fields = line.split_whitespace();
-        let (Some(iface), Some(destination), Some(metric)) =
-            (fields.next(), fields.next(), fields.nth(4))
-        else {
-            continue;
-        };
-        if destination != "00000000" || iface == skip || iface == "lo" {
-            continue;
-        }
-        let Ok(metric) = u32::from_str_radix(metric, 16) else {
-            continue;
-        };
-        if best.as_ref().is_none_or(|(current, _)| metric < *current) {
-            best = Some((metric, iface.to_owned()));
-        }
-    }
-    best.map(|(_, iface)| iface)
+    Some(RouteTable::parse(text, skip)?.default_device)
 }
 
 #[cfg(target_os = "linux")]
 pub fn wan_device(tun: &str) -> Result<String> {
-    let table = std::fs::read_to_string("/proc/net/route").context("read /proc/net/route")?;
-    parse_route_table(&table, tun).with_context(|| {
-        format!("no default route outside {tun} in /proc/net/route — WAN egress unknown")
-    })
+    Ok(RouteTable::load(tun)?.default_device)
 }
 
 #[cfg(not(target_os = "linux"))]

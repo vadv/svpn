@@ -1,7 +1,7 @@
 //! Linux local exit через TCP/UDP/ICMP-echo proxy: userspace-стек
 //! netstack-smoltcp терминирует потоки клиента, Tokio-сокеты с
-//! `SO_BINDTODEVICE` выносят их в WAN-интерфейс. Замена second-TUN local
-//! serve за фичей `local-proxy`.
+//! `SO_BINDTODEVICE` выносят их через интерфейс маршрута назначения.
+//! Замена second-TUN local serve за фичей `local-proxy`.
 //!
 //! Интеграция с Hub сохраняет контракт `local_exit`: канал исходящих
 //! `Packet{id, bytes}` внутрь, события `(Epoch, Event)` наружу. Hub работает
@@ -124,11 +124,51 @@ pub struct LocalProxy {
     pub server: LocalServer,
 }
 
-/// Продакшн-вход: автоопределение WAN-интерфейса (Linux), лимиты по умолчанию.
+#[derive(Clone)]
+struct Routing {
+    table: Option<egress::RouteTable>,
+    fixed: Option<String>,
+}
+
+impl Routing {
+    fn automatic(tun: &str) -> Result<Self> {
+        let table = egress::RouteTable::load(tun)?;
+        crate::info!(
+            "local-proxy: default egress via {} (tun {tun})",
+            table.default_device()
+        );
+        Ok(Routing {
+            table: Some(table),
+            fixed: None,
+        })
+    }
+
+    fn fixed(device: Option<String>) -> Self {
+        Routing {
+            table: None,
+            fixed: device,
+        }
+    }
+
+    fn device_for(&self, target: IpAddr) -> Option<String> {
+        match (&self.table, target) {
+            (Some(table), IpAddr::V4(ip)) => Some(table.device_for(ip).to_owned()),
+            (Some(_), IpAddr::V6(_)) => None,
+            (None, _) => self.fixed.clone(),
+        }
+    }
+
+    fn devices(&self) -> Vec<String> {
+        match &self.table {
+            Some(table) => table.devices().into_iter().map(str::to_owned).collect(),
+            None => self.fixed.clone().into_iter().collect(),
+        }
+    }
+}
+
+/// Продакшн-вход: маршруты Linux и интерфейс по каждому назначению.
 pub async fn start(epoch: Epoch, tun: &str, mtu: u16) -> Result<LocalProxy> {
-    let device = egress::wan_device(tun)?;
-    crate::info!("local-proxy: egress via {device} (tun {tun}, mtu {mtu})");
-    start_with(epoch, mtu, Some(device), Limits::default()).await
+    start_inner(epoch, mtu, Routing::automatic(tun)?, Limits::default()).await
 }
 
 /// Тестовый/явный вход: `device = None` отключает привязку (loopback-тесты).
@@ -136,6 +176,15 @@ pub async fn start_with(
     epoch: Epoch,
     mtu: u16,
     device: Option<String>,
+    limits: Limits,
+) -> Result<LocalProxy> {
+    start_inner(epoch, mtu, Routing::fixed(device), limits).await
+}
+
+async fn start_inner(
+    epoch: Epoch,
+    mtu: u16,
+    routing: Routing,
     limits: Limits,
 ) -> Result<LocalProxy> {
     if !(576..=1400).contains(&mtu) {
@@ -158,28 +207,16 @@ pub async fn start_with(
     let (stats_tx, latest) = watch::channel(Stats::default());
     let delivery = Arc::new(Delivery::default());
     let (shutdown_tx, _shutdown_rx) = watch::channel(false);
-    // RAW ICMP требует WAN-устройство; тестовый вход без device дропает echo.
-    let icmp_socket = device
-        .as_ref()
-        .and_then(|device| match egress::icmp_socket(Some(device)) {
-            Ok(socket) => Some(socket),
-            Err(error) => {
-                crate::warn!("local-proxy: ICMP echo unavailable — {error}");
-                None
-            }
-        });
-
     let task = tokio::spawn(run_proxy(
         ProxyArgs {
             epoch,
-            device,
+            routing,
             limits,
         },
         stack,
         runner,
         udp_socket,
         listener,
-        icmp_socket,
         outgoing_rx,
         events_tx,
         stats_tx,
@@ -197,7 +234,7 @@ pub async fn start_with(
 
 struct ProxyArgs {
     epoch: Epoch,
-    device: Option<String>,
+    routing: Routing,
     limits: Limits,
 }
 
@@ -282,7 +319,6 @@ async fn run_proxy(
     runner: netstack_smoltcp::Runner,
     udp_socket: netstack_smoltcp::UdpSocket,
     listener: netstack_smoltcp::TcpListener,
-    icmp_socket: Option<tokio::net::UdpSocket>,
     mut outgoing: mpsc::Receiver<Packet>,
     events: mpsc::Sender<(Epoch, Event)>,
     stats: watch::Sender<Stats>,
@@ -291,7 +327,7 @@ async fn run_proxy(
 ) -> Result<()> {
     let ProxyArgs {
         epoch,
-        device,
+        routing,
         limits,
     } = args;
     let _ = events.send((epoch, Event::Ready)).await;
@@ -328,13 +364,25 @@ async fn run_proxy(
     });
 
     let (flows_tx, mut flows_rx) = mpsc::unbounded_channel::<FlowMsg>();
-    let (icmp_tx, icmp_rx) = mpsc::channel::<icmp::IcmpRequest>(crate::hub::QUEUE);
     let (icmp_replies_tx, mut icmp_replies_rx) = mpsc::channel::<Vec<u8>>(crate::hub::QUEUE);
-    let icmp_relay = icmp_socket.map(|socket| {
-        let delivery = delivery.clone();
-        let replies = icmp_replies_tx.clone();
-        tokio::spawn(async move { icmp::relay(socket, icmp_rx, replies, delivery).await })
-    });
+    let mut icmp_senders = HashMap::new();
+    let mut icmp_relays = Vec::new();
+    for device in routing.devices() {
+        match egress::icmp_socket(Some(&device)) {
+            Ok(socket) => {
+                let (sender, requests) = mpsc::channel(crate::hub::QUEUE);
+                icmp_senders.insert(device, sender);
+                let delivery = delivery.clone();
+                let replies = icmp_replies_tx.clone();
+                icmp_relays.push(tokio::spawn(async move {
+                    icmp::relay(socket, requests, replies, delivery).await
+                }));
+            }
+            Err(error) => {
+                crate::warn!("local-proxy: ICMP echo unavailable on {device} — {error}");
+            }
+        }
+    }
     let mut state = State {
         ids: HashMap::new(),
         established: HashSet::new(),
@@ -350,7 +398,7 @@ async fn run_proxy(
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut proxy = Proxy {
         epoch,
-        device,
+        routing,
         limits,
         events: &events,
         delivery: &delivery,
@@ -358,7 +406,7 @@ async fn run_proxy(
         state: &mut state,
         flows: &flows_tx,
         inject: &inject_tx,
-        icmp: icmp_relay.is_some().then_some(icmp_tx),
+        icmp: icmp_senders,
         shutdown: &shutdown,
     };
     let result = proxy_loop(
@@ -381,7 +429,7 @@ async fn run_proxy(
     let _ = injector.await;
     stack_in_task.abort();
     let _ = stack_in_task.await;
-    if let Some(relay) = icmp_relay {
+    for relay in icmp_relays {
         relay.abort();
         let _ = relay.await;
     }
@@ -396,7 +444,7 @@ async fn run_proxy(
 
 struct Proxy<'a> {
     epoch: Epoch,
-    device: Option<String>,
+    routing: Routing,
     limits: Limits,
     events: &'a mpsc::Sender<(Epoch, Event)>,
     delivery: &'a Arc<Delivery>,
@@ -404,8 +452,8 @@ struct Proxy<'a> {
     state: &'a mut State,
     flows: &'a mpsc::UnboundedSender<FlowMsg>,
     inject: &'a mpsc::Sender<(Vec<u8>, SocketAddr, SocketAddr)>,
-    /// Канал ping-запросов в relay-задачу; None — без WAN (ICMP дропается).
-    icmp: Option<mpsc::Sender<icmp::IcmpRequest>>,
+    /// По одному каналу ping-запросов на исходящий интерфейс.
+    icmp: HashMap<String, mpsc::Sender<icmp::IcmpRequest>>,
     shutdown: &'a watch::Sender<bool>,
 }
 
@@ -480,7 +528,7 @@ async fn proxy_loop(
                     }
                 }
             }
-            reply = icmp_replies.recv(), if proxy.icmp.is_some() => {
+            reply = icmp_replies.recv(), if !proxy.icmp.is_empty() => {
                 let Some(reply) = reply else {
                     bail!("icmp relay ended");
                 };
@@ -567,13 +615,13 @@ async fn pump(proxy: &mut Proxy<'_>, stack_tx: &mpsc::Sender<Vec<u8>>, packet: P
         17 => {
             proxy.state.ids.insert(parsed.flow, packet.id);
         }
-        // Echo request: переписать identifier на proxy-id и отправить в WAN
-        // через raw-сокет; ответы возвращаются icmp::handle_reply.
+        // Echo request: переписать identifier на proxy-id и отправить через
+        // raw-сокет интерфейса назначения; ответы — icmp::handle_reply.
         1 => {
-            let Some(sender) = proxy.icmp.as_ref() else {
+            if proxy.icmp.is_empty() {
                 proxy.delivery.dropped();
                 return;
-            };
+            }
             if !parsed.can_open {
                 proxy.delivery.dropped();
                 return;
@@ -615,6 +663,14 @@ async fn pump(proxy: &mut Proxy<'_>, stack_tx: &mpsc::Sender<Vec<u8>>, packet: P
                 return;
             };
             let target = SocketAddr::new(IpAddr::V4(flow.destination), 0);
+            let Some(device) = proxy.routing.device_for(target.ip()) else {
+                proxy.delivery.dropped();
+                return;
+            };
+            let Some(sender) = proxy.icmp.get(&device) else {
+                proxy.delivery.dropped();
+                return;
+            };
             match sender.try_send(icmp::IcmpRequest {
                 target,
                 icmp: request,
@@ -689,7 +745,7 @@ fn relay_tcp(
     id: u64,
 ) {
     let key = flow_key(client, target, 6);
-    let device = proxy.device.clone();
+    let device = proxy.routing.device_for(target.ip());
     let mut shutdown = proxy.shutdown.subscribe();
     let flows = proxy.flows.clone();
     tokio::spawn(async move {
@@ -745,7 +801,7 @@ async fn relay_udp(
             return;
         }
         let (sender, datagrams) = mpsc::channel::<Vec<u8>>(64);
-        let device = proxy.device.clone();
+        let device = proxy.routing.device_for(target.ip());
         let idle = proxy.limits.udp_idle;
         let mut shutdown = proxy.shutdown.subscribe();
         let flows = proxy.flows.clone();

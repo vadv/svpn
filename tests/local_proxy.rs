@@ -580,3 +580,27 @@ eth0 0001A8C0 00000000 0001 0 0 0 00FFFFFF 0 0 0
 ";
     assert_eq!(parse_route_table(table, "tun0").as_deref(), Some("wlan0"));
 }
+
+#[test]
+fn route_table_sends_lan_to_its_connected_interface() {
+    use svpn::local_proxy::egress::RouteTable;
+
+    // The actual OpenWrt table: default via pppoe-rt, full-tunnel /1 via
+    // svpn0, and connected networks behind eth1, br-lan and brvm.
+    let table = "\
+Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT
+svpn0 00000000 00000000 0001 0 0 0 00000080 0 0 0
+pppoe-rt 00000000 01D8040A 0003 0 0 0 00000000 0 0 0
+eth1 00DCEF0A 00000000 0001 0 0 0 00FEFFFF 0 0 0
+svpn0 00000080 00000000 0001 0 0 0 00000080 0 0 0
+br-lan 0000A8C0 00000000 0001 0 0 0 00FFFFFF 0 0 0
+brvm 0015A8C0 00000000 0001 0 0 0 00FFFFFF 0 0 0
+";
+    let routes = RouteTable::parse(table, "svpn0").unwrap();
+    assert_eq!(routes.default_device(), "pppoe-rt");
+    assert_eq!(routes.device_for("8.8.8.8".parse().unwrap()), "pppoe-rt");
+    assert_eq!(routes.device_for("10.239.220.10".parse().unwrap()), "eth1");
+    assert_eq!(routes.device_for("192.168.0.10".parse().unwrap()), "br-lan");
+    assert_eq!(routes.device_for("192.168.21.10".parse().unwrap()), "brvm");
+    assert!(routes.devices().contains(&"br-lan"));
+}

@@ -60,6 +60,9 @@ def check(case, status, args=()):
         (root / "e2e").mkdir()
         (root / "bin").mkdir()
         shutil.copy2(pathlib.Path(__file__).with_name("run.sh"), root / "e2e/run.sh")
+        shutil.copy2(pathlib.Path(__file__).with_name("preflight.py"), root / "e2e/preflight.py")
+        # The wrapper checks the Compose file against the host before Docker.
+        shutil.copy2(pathlib.Path(__file__).parent.parent / "compose.yaml", root / "compose.yaml")
         docker = root / "bin/docker"
         docker.write_text(DOCKER)
         docker.chmod(0o755)

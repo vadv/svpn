@@ -16,12 +16,15 @@ from suite_sticky_asn import enable_target_masquerade
 
 PHONE = "172.30.77.9"
 TARGET = "172.30.77.4"
+LAN_TARGET = "172.30.88.10"
+LAN_NETWORK = "172.30.88.0/24"
+LAN_ROUTER = "172.30.88.2"
 EXIT = "172.30.77.2"
 CONFIG = pathlib.Path("/tmp/e2e-ikev2.hcl")
 CLIENTS = "10.78.0.0/24"
 
 
-def hub_config(chain=False, dns=("172.30.77.7",)):
+def hub_config(chain=False, dns=("172.30.77.7",), lan=False):
     """The hub with the IKEv2 server; `chain` gives it the RSA certificate
     chain instead of the single certificate, `dns` the resolvers it hands out."""
     cert, key = (
@@ -29,13 +32,13 @@ def hub_config(chain=False, dns=("172.30.77.7",)):
         if chain
         else ("/keys/ikev2/server.pem", "/keys/ikev2/server.key")
     )
+    lan_rule = f'sticky "lan" {{\n  ips = ["{LAN_NETWORK}"]\n  via = local\n}}\n' if lan else ""
     CONFIG.write_text(
         'ssh {\n  user = "root"\n  identity = "/keys/client"\n}\n'
         'log_level = "info"\n'
         'tunnel {\n  peer_name = "svpn0"\n  name = "svpn0"\n}\n'
         'transport {\n  stats = "1s"\n}\n'
-        f'server "s1" {{\n  address = "{EXIT}"\n}}\n'
-        "ikev2 {\n"
+        f'server "s1" {{\n  address = "{EXIT}"\n}}\n' + lan_rule + "ikev2 {\n"
         '  identity = "hub.test"\n'
         f'  cert_file = "{cert}"\n'
         f'  key_file = "{key}"\n'
@@ -72,16 +75,15 @@ def connected(**suites):
     return answer
 
 
-def traffic():
-    """A ping, a TCP connection and a UDP datagram, all to the target."""
-    ping = phone(op="ping", ip=TARGET, count=3)["out"]
+def traffic(destination=TARGET, seen=EXIT):
+    """A ping, a TCP connection and a UDP datagram, all to the destination."""
+    ping = phone(op="ping", ip=destination, count=3)["out"]
     assert "3 packets transmitted, 3 received, 0% packet loss" in ping, ping
-    # The target's echo server names the address it sees: the exit's, which
-    # is what a packet that crossed the hub and the exit looks like.
-    banner = phone(op="tcp", ip=TARGET, port=9000)["banner"]
-    assert banner == EXIT, banner
-    echo = phone(op="udp", ip=TARGET, port=9000, text="through the tunnel")
-    assert echo == {"reply": "through the tunnel", "peer": [TARGET, 9000]}, echo
+    # The target's echo server names the source address it sees.
+    banner = phone(op="tcp", ip=destination, port=9000)["banner"]
+    assert banner == seen, banner
+    echo = phone(op="udp", ip=destination, port=9000, text="through the tunnel")
+    assert echo == {"reply": "through the tunnel", "peer": [destination, 9000]}, echo
 
 
 def report(path):
@@ -219,6 +221,19 @@ def test_ikev2_idle_client_answers_liveness_with_message_id_zero():
     print("PASS ikev2: an idle phone answers the liveness probe with message ID zero")
 
 
+def test_ikev2_client_reaches_lan_and_keeps_exit_rules():
+    enable_target_masquerade()
+    with session("ikev2-lan", args=hub_config(lan=True), ready_timeout=20) as (process, path):
+        until(lambda: "ikev2: udp 500 and 4500" in path.read_text(), seconds=10)
+        connected(remote_ts=f"{TARGET}/32, {LAN_NETWORK}")
+        # Ordinary traffic still crosses the VPN exit.
+        traffic()
+        # The connected /24 uses the second, LAN interface of the hub.
+        traffic(destination=LAN_TARGET, seen=LAN_ROUTER)
+    cleanup_verified(process)
+    print("PASS ikev2: a phone reaches LAN while ordinary traffic keeps the VPN exit")
+
+
 TESTS = [
     (
         "test_ikev2_phone_traffic_crosses_the_hub_with_the_default_suite",
@@ -233,5 +248,9 @@ TESTS = [
     (
         "test_ikev2_idle_client_answers_liveness_with_message_id_zero",
         test_ikev2_idle_client_answers_liveness_with_message_id_zero,
+    ),
+    (
+        "test_ikev2_client_reaches_lan_and_keeps_exit_rules",
+        test_ikev2_client_reaches_lan_and_keeps_exit_rules,
     ),
 ]

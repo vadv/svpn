@@ -57,7 +57,7 @@ _SEQUENCE = (
     + ("jobs",) * 3
     + ("zombie",) * 3
     + ("dns",) * 3
-    + ("ikev2",) * 8
+    + ("ikev2",) * 9
 )
 _SUITES = {
     "bootstrap": suite_bootstrap,

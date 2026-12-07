@@ -1033,7 +1033,7 @@ impl Hub {
             generation: 1,
         };
         // Proxy-режим: без второго TUN и хуков, пакеты идут в userspace-стек
-        // и наружу через WAN-сокеты. Адреса не транслируются.
+        // и наружу через сокеты маршрута назначения. Адреса не транслируются.
         match local_proxy::start(epoch, primary_tun, params.mtu).await {
             Ok(proxy) => {
                 self.local = Some(LocalExitState {

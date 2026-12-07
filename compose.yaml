@@ -114,7 +114,7 @@ services:
   client:
     image: svpn-test:local
     init: true
-    command: [python3, -u, /e2e/integration.py]
+    command: ["/bin/sh", "-c", "ip route replace default via 172.30.77.1 && exec python3 -u /e2e/integration.py"]
     cap_add: [NET_ADMIN, NET_RAW]
     sysctls:
       net.ipv4.ip_forward: 1
@@ -130,11 +130,22 @@ services:
     networks:
       test:
         ipv4_address: 172.30.77.3
+      lan:
+        ipv4_address: 172.30.88.2
     depends_on:
       server:
         condition: service_healthy
       dns:
         condition: service_started
+
+
+  lan_target:
+    image: svpn-test:local
+    init: true
+    command: [python3, -u, /e2e/target.py]
+    networks:
+      lan:
+        ipv4_address: 172.30.88.10
 
   target:
     image: svpn-test:local
@@ -167,3 +178,8 @@ networks:
     ipam:
       config:
         - subnet: 172.32.77.0/24
+  lan:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.88.0/24

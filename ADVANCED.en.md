@@ -94,11 +94,13 @@ Routing is exactly two mechanisms:
 ### `via = local`: how the local egress works
 
 No second TUN is created. The local egress is a proxy inside `serve`: TCP
-and UDP flows are terminated by a userspace stack, ICMP echo by a single
-raw socket (the identifier is rewritten to a proxy-id). Outbound sockets
-are bound to the WAN interface (`SO_BINDTODEVICE`), which is picked
-automatically from the routing table; no NAT or nftables on the client.
-Server hooks on the VPSs keep working as before.
+and UDP flows are terminated by a userspace stack, ICMP echo by raw sockets
+on the required interfaces (the identifier is rewritten to a proxy-id).
+Outbound sockets are bound with `SO_BINDTODEVICE` to the interface selected
+by the most specific destination route in `/proc/net/route`: a connected LAN
+uses its own interface, everything else uses the default-route WAN, and the
+TUN is excluded. No NAT or nftables on the client. Server hooks on the VPSs
+keep working as before.
 
 Accepted decisions:
 
@@ -288,6 +290,12 @@ ports must be open in the firewall and reachable from outside.
 Add the block:
 
 ```hcl
+# The connected LAN stays direct; everything else follows SVPN exit rules.
+sticky "home" {
+  ips = ["192.168.0.0/24"]
+  via = local
+}
+
 ikev2 {
   identity  = "router.example.com"
   cert_file = "/etc/ssl/acme/router.example.com.fullchain.pem"
