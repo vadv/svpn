@@ -45,12 +45,12 @@ sticky "work" {
 
 sticky "ru" {
   countries = ["RU"]
-  via       = local     # outside the VPN: the site sees your home IP
+  via       = local     // directly from this machine: the site sees your home IP
 }
 
 sticky "home" {
   ips = ["192.168.0.0/24"]
-  via = local            // the home network: directly, through its own interface
+  via       = local     // directly from this machine: into the home network
 }
 
 // the diagram's third branch — whatever the rules did not catch:
