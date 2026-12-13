@@ -243,13 +243,16 @@ fn verify_psk(auth: &Authentication, psk: &[u8], expected_octets: &[u8]) -> Resu
 /// what the peer negotiated: RFC 7427 Digital Signature (method 14) when it
 /// advertised SHA-256 in `SIGNATURE_HASH_ALGORITHMS`, otherwise the classic
 /// ECDSA-P256-SHA256 (method 9, RFC 4754). A native EAP client (iOS) sends no
-/// `SIGNATURE_HASH_ALGORITHMS`, so it needs the classic method.
+/// `SIGNATURE_HASH_ALGORITHMS`, so it needs the classic method. Method 9 has
+/// no RSA form — its raw `r || s` data is ECDSA-only — so an RSA key always
+/// goes out as method 14, advertisement or not.
 pub(crate) fn cert_auth_payload(
     key: &SigningKey,
     peer_signature_hashes: &[u16],
     octets: &[u8],
 ) -> Result<Authentication, IkeError> {
-    if peer_signature_hashes.contains(&sighash::SHA2_256) {
+    let rsa = matches!(key, SigningKey::RsaSha256(_));
+    if peer_signature_hashes.contains(&sighash::SHA2_256) || rsa {
         Ok(Authentication {
             method: auth_method::DIGITAL_SIGNATURE,
             data: key.sign_auth_data(octets)?,
@@ -944,6 +947,40 @@ mod tests {
             responder_process_auth(&resp_sa, &req, &rcfg, 2, &[2u8; IV_LEN], None).unwrap_err(),
             IkeError::AuthFailed
         );
+    }
+
+    #[test]
+    fn rsa_key_goes_out_as_method_14_when_peer_is_silent_about_hashes() {
+        // Regression: method 9 is ECDSA-only, so an RSA server key facing a
+        // peer that advertises no SIGNATURE_HASH_ALGORITHMS must still produce
+        // a verifiable method-14 AUTH instead of failing to sign.
+        use crate::ikev2::sign::VerifyingKey;
+        use crate::test_certs::RSA_KEY_PK8;
+        use rsa::pkcs8::DecodePrivateKey;
+        let key = rsa::RsaPrivateKey::from_pkcs8_der(RSA_KEY_PK8).unwrap();
+        let public = key.to_public_key();
+        let signing = SigningKey::RsaSha256(Box::new(key));
+        let octets = b"RSA AUTH over a peer silent about signature hashes";
+        let auth = cert_auth_payload(&signing, &[], octets).unwrap();
+        assert_eq!(auth.method, auth_method::DIGITAL_SIGNATURE);
+        VerifyingKey::Rsa(public)
+            .verify_auth_data(&auth.data, octets)
+            .unwrap();
+    }
+
+    #[test]
+    fn ecdsa_key_keeps_method_9_and_uses_14_when_advertised() {
+        // The classic method belongs to ECDSA alone: no advertisement → raw
+        // r||s method 9; with SHA-256 advertised → method 14.
+        use crate::test_certs::LEAF_SCALAR;
+        let signing =
+            SigningKey::EcdsaP256(p256::ecdsa::SigningKey::from_slice(LEAF_SCALAR).unwrap());
+        let octets = b"ECDSA AUTH";
+        let classic = cert_auth_payload(&signing, &[], octets).unwrap();
+        assert_eq!(classic.method, auth_method::ECDSA_SHA256_P256);
+        assert_eq!(classic.data.len(), 64); // raw r || s for P-256
+        let modern = cert_auth_payload(&signing, &[sighash::SHA2_256], octets).unwrap();
+        assert_eq!(modern.method, auth_method::DIGITAL_SIGNATURE);
     }
 
     #[test]
