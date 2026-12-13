@@ -979,6 +979,15 @@ mod tests {
         assert_eq!(classic.data.len(), 64); // raw r || s for P-256
         let modern = cert_auth_payload(&signing, &[sighash::SHA2_256], octets).unwrap();
         assert_eq!(modern.method, auth_method::DIGITAL_SIGNATURE);
+
+        // RSA must go out as method 14 with the advertisement too — not just
+        // when the peer is silent.
+        use crate::test_certs::RSA_KEY_PK8;
+        use rsa::pkcs8::DecodePrivateKey;
+        let rsa_key = rsa::RsaPrivateKey::from_pkcs8_der(RSA_KEY_PK8).unwrap();
+        let rsa_signing = SigningKey::RsaSha256(Box::new(rsa_key));
+        let rsa_modern = cert_auth_payload(&rsa_signing, &[sighash::SHA2_256], octets).unwrap();
+        assert_eq!(rsa_modern.method, auth_method::DIGITAL_SIGNATURE);
     }
 
     #[test]
