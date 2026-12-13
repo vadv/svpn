@@ -577,7 +577,8 @@ impl EapResponder {
                 return Ok(EapEvent::Failed(None));
             };
             let offer = SecurityAssociation::parse(sai2)?;
-            let child = select_child(&offer).zip(child_spi(&offer));
+            let child = select_child(&offer)
+                .and_then(|suite| child_spi(&offer, &suite).map(|spi| (suite, spi)));
             // Keep the IDi verbatim: the final AUTH signs over it.
             self.peer_idi = find(&ps, PayloadType::IdInitiator).unwrap_or(&[]).to_vec();
             let idr = self.id.to_bytes();

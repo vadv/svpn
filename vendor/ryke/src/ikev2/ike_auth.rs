@@ -198,16 +198,14 @@ impl AuthPayloads {
     }
 }
 
-/// The SPI of the CHILD SA a proposal set describes: every proposal of one SA
-/// payload carries the same SPI (RFC 7296 §2.7), four bytes for ESP.
-pub(crate) fn child_spi(sa: &SecurityAssociation) -> Option<u32> {
-    let first = sa.proposals.first()?;
-    let bytes: [u8; 4] = first.spi.as_slice().try_into().ok()?;
-    let spi = u32::from_be_bytes(bytes);
-    sa.proposals
-        .iter()
-        .all(|p| p.spi == first.spi)
-        .then_some(spi)
+/// The SPI of the CHILD SA a proposal set describes: the SPI of the proposal
+/// `select_child` chose. RFC 7296 lets every proposal carry its own SPI —
+/// Android sends two proposals with different SPIs, and demanding equality
+/// rejected the whole offer. Four bytes for ESP.
+pub(crate) fn child_spi(sa: &SecurityAssociation, suite: &ChildSuite) -> Option<u32> {
+    let proposal = sa.proposals.iter().find(|p| p.num == suite.proposal_num)?;
+    let bytes: [u8; 4] = proposal.spi.as_slice().try_into().ok()?;
+    Some(u32::from_be_bytes(bytes))
 }
 
 fn psk_auth_payload(psk: &[u8], signed_octets: &[u8]) -> Authentication {
@@ -243,13 +241,16 @@ fn verify_psk(auth: &Authentication, psk: &[u8], expected_octets: &[u8]) -> Resu
 /// what the peer negotiated: RFC 7427 Digital Signature (method 14) when it
 /// advertised SHA-256 in `SIGNATURE_HASH_ALGORITHMS`, otherwise the classic
 /// ECDSA-P256-SHA256 (method 9, RFC 4754). A native EAP client (iOS) sends no
-/// `SIGNATURE_HASH_ALGORITHMS`, so it needs the classic method.
+/// `SIGNATURE_HASH_ALGORITHMS`, so it needs the classic method. Method 9 has
+/// no RSA form — its raw `r || s` data is ECDSA-only — so an RSA key always
+/// goes out as method 14, advertisement or not.
 pub(crate) fn cert_auth_payload(
     key: &SigningKey,
     peer_signature_hashes: &[u16],
     octets: &[u8],
 ) -> Result<Authentication, IkeError> {
-    if peer_signature_hashes.contains(&sighash::SHA2_256) {
+    let rsa = matches!(key, SigningKey::RsaSha256(_));
+    if peer_signature_hashes.contains(&sighash::SHA2_256) || rsa {
         Ok(Authentication {
             method: auth_method::DIGITAL_SIGNATURE,
             data: key.sign_auth_data(octets)?,
@@ -476,10 +477,9 @@ pub fn responder_process_auth(
     let idr_body = cfg.id.to_bytes();
     let our_octets = responder_signed_octets(&sa.resp_message, &sa.ni, &sa.keys.sk_pr, &idr_body);
     let (auth, cert_payloads) = build_local_auth(cfg, sa, &our_octets)?;
-    let child = got
-        .child_offer
-        .as_ref()
-        .and_then(|offer| select_child(offer).zip(child_spi(offer)));
+    let child = got.child_offer.as_ref().and_then(|offer| {
+        select_child(offer).and_then(|suite| child_spi(offer, &suite).map(|spi| (suite, spi)))
+    });
 
     let mut inner_out = vec![(PayloadType::IdResponder, idr_body.clone())];
     inner_out.extend(cert_payloads);
@@ -612,8 +612,9 @@ pub fn initiator_verify_auth(
 
     let octets = responder_signed_octets(&sa.resp_message, &sa.ni, &sa.keys.sk_pr, &got.id_body);
     verify_peer_auth(cfg, &got, &octets)?;
-    let peer_child_spi = child_spi(got.child_offer.as_ref().ok_or(IkeError::NoProposalChosen)?)
-        .ok_or(IkeError::NoProposalChosen)?;
+    let offer = got.child_offer.as_ref().ok_or(IkeError::NoProposalChosen)?;
+    let suite = select_child(offer).ok_or(IkeError::NoProposalChosen)?;
+    let peer_child_spi = child_spi(offer, &suite).ok_or(IkeError::NoProposalChosen)?;
     Ok((
         Identification::parse(&got.id_body)?,
         peer_child_spi,
@@ -947,31 +948,157 @@ mod tests {
     }
 
     #[test]
-    fn the_child_spi_must_be_the_same_in_every_proposal() {
-        let proposal = |spi: u32| Proposal {
-            num: 1,
+    fn rsa_key_goes_out_as_method_14_when_peer_is_silent_about_hashes() {
+        // Regression: method 9 is ECDSA-only, so an RSA server key facing a
+        // peer that advertises no SIGNATURE_HASH_ALGORITHMS must still produce
+        // a verifiable method-14 AUTH instead of failing to sign.
+        use crate::ikev2::sign::VerifyingKey;
+        use crate::test_certs::RSA_KEY_PK8;
+        use rsa::pkcs8::DecodePrivateKey;
+        let key = rsa::RsaPrivateKey::from_pkcs8_der(RSA_KEY_PK8).unwrap();
+        let public = key.to_public_key();
+        let signing = SigningKey::RsaSha256(Box::new(key));
+        let octets = b"RSA AUTH over a peer silent about signature hashes";
+        let auth = cert_auth_payload(&signing, &[], octets).unwrap();
+        assert_eq!(auth.method, auth_method::DIGITAL_SIGNATURE);
+        VerifyingKey::Rsa(public)
+            .verify_auth_data(&auth.data, octets)
+            .unwrap();
+    }
+
+    #[test]
+    fn ecdsa_key_keeps_method_9_and_uses_14_when_advertised() {
+        // The classic method belongs to ECDSA alone: no advertisement → raw
+        // r||s method 9; with SHA-256 advertised → method 14.
+        use crate::test_certs::LEAF_SCALAR;
+        let signing =
+            SigningKey::EcdsaP256(p256::ecdsa::SigningKey::from_slice(LEAF_SCALAR).unwrap());
+        let octets = b"ECDSA AUTH";
+        let classic = cert_auth_payload(&signing, &[], octets).unwrap();
+        assert_eq!(classic.method, auth_method::ECDSA_SHA256_P256);
+        assert_eq!(classic.data.len(), 64); // raw r || s for P-256
+        let modern = cert_auth_payload(&signing, &[sighash::SHA2_256], octets).unwrap();
+        assert_eq!(modern.method, auth_method::DIGITAL_SIGNATURE);
+
+        // RSA must go out as method 14 with the advertisement too — not just
+        // when the peer is silent.
+        use crate::test_certs::RSA_KEY_PK8;
+        use rsa::pkcs8::DecodePrivateKey;
+        let rsa_key = rsa::RsaPrivateKey::from_pkcs8_der(RSA_KEY_PK8).unwrap();
+        let rsa_signing = SigningKey::RsaSha256(Box::new(rsa_key));
+        let rsa_modern = cert_auth_payload(&rsa_signing, &[sighash::SHA2_256], octets).unwrap();
+        assert_eq!(rsa_modern.method, auth_method::DIGITAL_SIGNATURE);
+    }
+
+    #[test]
+    fn child_spi_takes_the_spi_of_the_selected_proposal() {
+        // RFC 7296 does not require proposal SPIs to be equal; the old rule
+        // rejected any multi-proposal offer whose SPIs differed — Android's.
+        let proposal = |num: u8, spi: u32| Proposal {
+            num,
             protocol_id: protocol_id::ESP,
             spi: spi.to_be_bytes().to_vec(),
             transforms: Algorithm::Aes256Gcm.transforms(),
         };
-        let one = SecurityAssociation {
-            proposals: vec![proposal(7), proposal(7)],
+        let same = SecurityAssociation {
+            proposals: vec![proposal(1, 7), proposal(1, 7)],
         };
-        let two = SecurityAssociation {
-            proposals: vec![proposal(7), proposal(8)],
+        let suite = select_child(&same).unwrap();
+        assert_eq!(child_spi(&same, &suite), Some(7));
+
+        let different = SecurityAssociation {
+            proposals: vec![proposal(1, 7), proposal(2, 8)],
         };
-        assert_eq!(child_spi(&one), Some(7));
-        assert_eq!(child_spi(&two), None);
-        assert_eq!(child_spi(&SecurityAssociation { proposals: vec![] }), None);
+        let suite = select_child(&different).unwrap();
+        assert_eq!(suite.proposal_num, 1);
+        assert_eq!(child_spi(&different, &suite), Some(7));
+
+        // A suite that matches no proposal, and a short SPI, stay None.
+        let stray = ChildSuite {
+            proposal_num: 9,
+            algorithm: Algorithm::Aes256Gcm,
+            lists_esn: false,
+        };
+        assert_eq!(child_spi(&same, &stray), None);
         let short = SecurityAssociation {
             proposals: vec![Proposal {
                 num: 1,
                 protocol_id: protocol_id::ESP,
                 spi: vec![1, 2],
-                transforms: vec![],
+                transforms: Algorithm::Aes256Gcm.transforms(),
             }],
         };
-        assert_eq!(child_spi(&short), None);
+        let suite = select_child(&short).unwrap();
+        assert_eq!(child_spi(&short, &suite), None);
+    }
+
+    #[test]
+    fn android_two_proposal_offer_keeps_its_own_spi_per_proposal() {
+        // The exact SAi2 Android sent the live router (diag, 2026-12-13):
+        // two proposals with different SPIs. P1 must win with AES-CBC-256
+        // and P1's own SPI — the equality rule used to reject the whole offer.
+        let encr = |id: u16, bits: Option<u16>| Transform {
+            transform_type: transform_type::ENCR,
+            transform_id: id,
+            key_length: bits,
+        };
+        let integ = |id: u16| Transform {
+            transform_type: transform_type::INTEG,
+            transform_id: id,
+            key_length: None,
+        };
+        let esn_off = || Transform {
+            transform_type: transform_type::ESN,
+            transform_id: transform_id::ESN_NONE,
+            key_length: None,
+        };
+        let p1 = Proposal {
+            num: 1,
+            protocol_id: protocol_id::ESP,
+            spi: vec![98, 168, 103, 206],
+            transforms: vec![
+                encr(13, Some(256)),
+                encr(13, Some(192)),
+                encr(13, Some(128)),
+                encr(12, Some(256)),
+                encr(12, Some(192)),
+                encr(12, Some(128)),
+                integ(14),
+                integ(13),
+                integ(12),
+                integ(5),
+                integ(8),
+                esn_off(),
+            ],
+        };
+        let p2 = Proposal {
+            num: 2,
+            protocol_id: protocol_id::ESP,
+            spi: vec![28, 211, 159, 180],
+            transforms: vec![
+                encr(28, None),
+                encr(20, Some(256)),
+                encr(20, Some(192)),
+                encr(20, Some(128)),
+                encr(19, Some(256)),
+                encr(19, Some(192)),
+                encr(19, Some(128)),
+                encr(18, Some(256)),
+                encr(18, Some(192)),
+                encr(18, Some(128)),
+                esn_off(),
+            ],
+        };
+        let offer = SecurityAssociation {
+            proposals: vec![p1, p2],
+        };
+        let suite = select_child(&offer).unwrap();
+        assert_eq!(suite.proposal_num, 1);
+        assert_eq!(suite.algorithm, Algorithm::Aes256Cbc);
+        assert_eq!(
+            child_spi(&offer, &suite),
+            Some(u32::from_be_bytes([98, 168, 103, 206]))
+        );
     }
 
     #[test]
