@@ -120,7 +120,7 @@ pub fn responder_process_rekey(
     let (first, inner) = open_encrypted(request, &sa.peer_cipher()?)?;
     let (offer, ni) = find_sa_and_nonce(first, &inner)?;
     let chosen = select_child(&offer).ok_or(IkeError::NoProposalChosen)?;
-    let peer_spi = child_spi(&offer).ok_or(IkeError::NoProposalChosen)?;
+    let peer_spi = child_spi(&offer, &chosen).ok_or(IkeError::NoProposalChosen)?;
 
     // Traffic selectors: mirror exactly what IKE_AUTH did for this client. At AUTH we
     // narrow TSi to the client's assigned /32 and set TSr = full-tunnel; iOS installs
@@ -192,7 +192,7 @@ pub fn initiator_complete_rekey(
     let (first, inner) = open_encrypted(response, &sa.peer_cipher()?)?;
     let (offer, nr) = find_sa_and_nonce(first, &inner)?;
     let chosen = select_child(&offer).ok_or(IkeError::NoProposalChosen)?;
-    let peer_spi = child_spi(&offer).ok_or(IkeError::NoProposalChosen)?;
+    let peer_spi = child_spi(&offer, &chosen).ok_or(IkeError::NoProposalChosen)?;
     ChildSa::derive(
         &sa.keys.sk_d,
         ni,
